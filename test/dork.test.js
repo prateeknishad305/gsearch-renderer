@@ -11,6 +11,7 @@ const {
   enforceDork,
   hostMatchesSite,
   isHostSiteTarget,
+  unwrapTracker,
 } = require('../api/lib/dork');
 
 test('parseDork detects operators, phrases and exclusions', () => {
@@ -110,9 +111,58 @@ test('enforceDork drops results outside site: and filetype:', () => {
     { url: 'https://openai.com/index', title: 'offsite' },
     { url: 'https://github.com/org/repo', title: 'noext' },
     { url: 'https://wikipedia.org/wiki/GitHub', title: 'wiki' },
+
+    { url: 'https://github.com/org/repo/blob/main/page.html', title: 'otherext' },
   ];
   const out = enforceDork(rows, info);
-  assert.deepEqual(out.map((r) => r.title), ['ok', 'sub']);
+  // A url without a file extension says nothing about the file type, so the
+
+  // engine's answer stands; a url that shows a different type does not.
+  assert.deepEqual(out.map((r) => r.title), ['ok', 'sub', 'noext']);
+});
+
+test('enforceDork keeps a file type result whose url has no extension', () => {
+  const info = parseDork('filetype:pdf asyncio');
+  const rows = [
+    { url: 'https://arxiv.org/pdf/2301.00001', title: 'a' },
+    { url: 'https://example.com/download?id=42', title: 'b' },
+    { url: 'https://example.com/paper.pdf', title: 'c' },
+    { url: 'https://example.com/paper.html', title: 'd' },
+  ];
+  const out = enforceDork(rows, info);
+  assert.deepEqual(out.map((r) => r.title), ['a', 'b', 'c']);
+});
+
+test('a negated site operator excludes instead of requiring', () => {
+  const info = parseDork('site:python.org -site:evil.com');
+  assert.deepEqual(info.site_targets, ['python.org']);
+  assert.deepEqual(info.excluded_site_targets, ['evil.com']);
+  const out = enforceDork(
+    [
+      { url: 'https://www.python.org/x', title: 'keep' },
+      { url: 'https://evil.com/y', title: 'drop' },
+      { url: 'https://docs.python.org/z', title: 'keep' },
+    ],
+    info
+  );
+  assert.deepEqual(out.map((r) => r.title), ['keep', 'keep']);
+});
+
+test('a query that only excludes is a dork too', () => {
+  const info = parseDork('-site:evil.com');
+  assert.equal(info.has_operators, true);
+  assert.deepEqual(info.site_targets, []);
+  assert.deepEqual(info.excluded_site_targets, ['evil.com']);
+});
+
+test('a click tracker does not hide the destination from the site filter', () => {
+  const info = parseDork('site:python.org');
+  const tracked =
+    'https://www.bing.com/ck/a?!&&p=7c8e1d697bb78e2b2df6ddce019599435d81d122e15d344f53e023c93447086a' +
+    'JmltdHM9MTc5NTIxOTIwMA&ptn=3&ver=2&u=a1aHR0cHM6Ly93d3cucHl0aG9uLm9yZy8&ntb=1';
+  const out = enforceDork([{ url: tracked }, { url: 'https://mybank.com/' }], info);
+  assert.equal(out.length, 1);
+  assert.equal(unwrapTracker(tracked), 'https://www.python.org/');
 });
 
 test('enforceDork keeps results when there is no site constraint', () => {

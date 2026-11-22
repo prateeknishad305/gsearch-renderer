@@ -843,7 +843,10 @@ async function googleExits() {
 function matchesSite(url, targets) {
   let host = '';
   try {
-    host = new URL(url).hostname;
+    // A click tracker hides the destination, and the tracker host is not the
+    // host the dork asked for.
+    const { unwrapTracker } = require('./dork');
+    host = new URL(unwrapTracker(url)).hostname;
   } catch {
     return false;
   }

@@ -68,6 +68,8 @@ function parseDork(query) {
   const operators = {};
   let isDork = false;
 
+  // A negated operator ("-site:example.com") excludes instead of requiring.
+  const excludedSites = [];
   for (const [key, re] of OPERATORS) {
     re.lastIndex = 0;
     let m;
@@ -75,6 +77,12 @@ function parseDork(query) {
       isDork = true;
       const value = unquote(m[1]);
       if (!value) continue;
+      const negated = raw.slice(Math.max(0, m.index - 1), m.index) === '-';
+      if (negated && key === 'site') {
+        const host = normalizeSite(value);
+        if (host && !excludedSites.includes(host)) excludedSites.push(host);
+        continue;
+      }
       if (!operators[key]) operators[key] = [];
       if (!operators[key].includes(value)) operators[key].push(value);
     }
@@ -90,11 +98,14 @@ function parseDork(query) {
 
   return {
     is_dork: isDork,
-    has_operators: Object.keys(operators).length > 0,
+    // A query that only excludes ("-site:example.com") is a dork too.
+    has_operators: Object.keys(operators).length > 0 || excludedSites.length > 0,
     operators,
     phrases,
     exclusions,
     site_targets: Array.from(new Set(siteTargets)),
+    // The hosts the dork asks to leave out.
+    excluded_site_targets: excludedSites,
   };
 }
 
@@ -127,14 +138,15 @@ function isFileTypeKey(key) {
 const OPERATOR_RE = {};
 for (const [key, re] of OPERATORS) OPERATOR_RE[key] = re;
 
-// Removes the given operators from a query.
+// Removes the given operators from a query. A negation in front of the
+// operator goes with it: "-site:example.com" must not leave a stray "-" behind.
 function stripOperators(query, keys) {
   let q = String(query || '');
   for (const key of keys || []) {
     const re = isFileTypeKey(key) ? FILETYPE_RE : OPERATOR_RE[key];
     if (!re) continue;
     re.lastIndex = 0;
-    q = q.replace(re, ' ');
+    q = q.replace(re, ' ').replace(/(^|\s)-\s+/g, '$1');
   }
   return q.replace(/\s+/g, ' ').trim();
 }
@@ -272,18 +284,52 @@ function hostMatchesSite(host, target) {
   return h === t || h.endsWith(`.${t}`);
 }
 
+// Some engines wrap the destination in a click tracker ("/ck/a?...&u=a1...",
+// "/url?q=..."). The host of such a url is the search engine, not the
+// destination, so the constraint would be checked against the wrong host and
+// every result would be dropped. Unwrap it before the host is compared.
+function unwrapTracker(url) {
+  const raw = String(url || '');
+  if (!/(?:\/ck\/a\?|\/url\?|\/goto\?)/i.test(raw)) return raw;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return raw;
+  }
+  const enc = parsed.searchParams.get('u') || parsed.searchParams.get('q') || parsed.searchParams.get('url') || '';
+  if (!enc) return raw;
+  if (/^https?:\/\//i.test(enc)) return enc;
+  try {
+    let payload = enc.replace(/^a[13]/, '');
+    payload = payload.replace(/-/g, '+').replace(/_/g, '/');
+    while (payload.length % 4) payload += '=';
+    const dec = Buffer.from(payload, 'base64').toString('utf8');
+    if (/^https?:\/\//i.test(dec)) return dec;
+  } catch {
+    /* keep the original */
+  }
+  return raw;
+}
+
 function enforceDork(results, dorkInfo) {
   if (!Array.isArray(results) || !dorkInfo) return results;
   let out = results;
 
   const sites = dorkInfo.site_targets || [];
-  if (sites.length) {
+  const excludedSites = dorkInfo.excluded_site_targets || [];
+  if (sites.length || excludedSites.length) {
     out = out.filter((r) => {
+      let host = '';
       try {
-        return sites.some((s) => hostMatchesSite(new URL(r.url).hostname, s));
+        host = new URL(unwrapTracker(r.url)).hostname;
       } catch {
         return false;
       }
+      // "-site:example.com" excludes the host, it does not require it.
+      if (excludedSites.some((x) => hostMatchesSite(host, x))) return false;
+      if (!sites.length) return true;
+      return sites.some((s) => hostMatchesSite(host, s));
     });
   }
 
@@ -295,12 +341,21 @@ function enforceDork(results, dorkInfo) {
     .map((v) => String(v).replace(/^\./, '').toLowerCase());
   if (filetypes.length) {
     out = out.filter((r) => {
+      let path = '';
       try {
-        const path = new URL(r.url).pathname.toLowerCase();
-        return filetypes.some((ext) => path.endsWith(`.${ext}`));
+        path = new URL(r.url).pathname.toLowerCase();
       } catch {
         return false;
       }
+      const last = path.split('/').pop() || '';
+      const ext = last.match(/\.([a-z]{1,8})$/);
+      // A url without a file extension says nothing about the file type:
+      // "https://example.com/download?id=42" and "https://arxiv.org/pdf/2301.00001"
+      // are pdfs as often as they are not, and the engine that returned them
+      // did apply the operator. Only a url that shows a *different* type is
+      // evidence against the result.
+      if (!ext) return true;
+      return filetypes.some((want) => ext[1] === want);
     });
   }
 
@@ -332,6 +387,7 @@ module.exports = {
   parseDork,
   engineSupport,
   adaptQuery,
+  unwrapTracker,
   nativeSupport,
   usesOperatorParameter,
   stripOperator,

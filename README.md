@@ -823,6 +823,23 @@ The engines that understand the operator answer first, the others stay in the
 chain, and a query that is nothing but an operator (`site:github.com`) keeps
 its value as a plain word so the engine is never asked an empty question.
 
+#### What the client side filter does, and does not do
+
+The filter is a safety net against an engine that ignores the operator, not a
+second search engine. It has to be careful, because a filter that is too
+strict throws away exactly the results the dork asked for:
+
+| Constraint | A result is kept when |
+|------------|--------------------|
+| `site:example.com` | its host is `example.com` or a subdomain of it |
+| `-site:example.com` | its host is *not* `example.com` â a negated operator excludes, it does not require |
+| `filetype:pdf` | its url shows no other file type, or shows no type at all â `https://example.com/download?id=42` and `https://arxiv.org/pdf/2301.00001` are pdfs as often as they are not, and the engine that returned them did apply the operator |
+| `inurl:login` | its url contains the token |
+
+A click tracker does not hide the destination from the filter: a Bing
+`/ck/a?...&u=a1...` url is unwrapped before the host is compared, so a dork is
+not emptied by an engine that wraps its links.
+
 #### Datacenter proxies
 
 Google serves datacenter IPs a degraded SERP without operator support, so a
