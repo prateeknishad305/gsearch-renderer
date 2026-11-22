@@ -4,7 +4,7 @@
 // friends) and AI Mode / AI Overview chrome. Defaults are ON; disable with
 // FILTER_VIDEO=0 or FILTER_AI_MODE=0.
 
-const { hostMatchesSite } = require('./dork');
+const { hostMatchesSite, unwrapTrackingUrl } = require('./dork');
 
 function envOn(name, dflt) {
   const v = process.env[name];
@@ -108,7 +108,7 @@ function dropBlog() {
 
 function hostOf(url) {
   try {
-    return new URL(String(url || '')).hostname.toLowerCase();
+    return new URL(unwrapTrackingUrl(String(url || ''))).hostname.toLowerCase();
   } catch {
     return '';
   }
@@ -221,7 +221,7 @@ function applyDomainFilters(list, opts = {}) {
   const allowed = (opts.allowDomains || []).map((d) => String(d).toLowerCase());
   if (!useSocial && !useDev && !useUgc && !useForum && !useBlog && !blocked.length) return list;
   return list.filter((r) => {
-    const url = String((r && r.url) || '');
+    const url = unwrapTrackingUrl(String((r && r.url) || ''));
     const host = hostOf(url);
     if (!host) return true;
     if (allowed.some((d) => hostMatchesSite(host, d))) return true;

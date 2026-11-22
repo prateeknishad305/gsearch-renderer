@@ -1,12 +1,26 @@
 'use strict';
 
+const os = require('os');
+
 function intEnv(name, dflt) {
   const v = parseInt(process.env[name], 10);
   return Number.isFinite(v) && v > 0 ? v : dflt;
 }
 
+// Every race entry is a full browser render on a proxy, so the width has to
+// match the number of cores: more parallel renders than cores only makes every
+// one of them slower and blows the request deadline.
+function cpuCount() {
+  try {
+    return Math.max(1, os.cpus().length);
+  } catch {
+    return 2;
+  }
+}
+
 function raceWidth() {
-  return Math.min(16, Math.max(1, intEnv('PROXY_RACE', 4)));
+  const dflt = Math.max(1, Math.min(4, cpuCount()));
+  return Math.min(16, Math.max(1, intEnv('PROXY_RACE', dflt)));
 }
 
 function batches(list, size) {

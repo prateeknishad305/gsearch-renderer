@@ -800,7 +800,7 @@ async function googleExits() {
 
 // Google lite search: geo-correct URL, hardened transport, and a page loop
 // that tops up short pages so a request for N results actually returns N.
-async function googleLiteSearch({ engine, query, num, hl, gl, start, tbs, before, after, deadlineAt }) {
+async function googleLiteSearch({ engine, query, num, hl, gl, start, tbs, before, after, deadlineAt, proxyless = false, browser = null }) {
   const googleLite = require('./googleLite');
   const { parseExtras } = require('./googleExtract');
   const t0 = Date.now();
@@ -815,8 +815,17 @@ async function googleLiteSearch({ engine, query, num, hl, gl, start, tbs, before
   const slack = topUp ? Math.max(0, parseInt(process.env.LITE_TOPUP_SLACK, 10) || 1) : 0;
   const maxPages = Math.min(10, Math.ceil(want / 10) + slack);
   const timeoutMs = Math.max(1200, Math.min(15000, parseInt(process.env.LITE_GOOGLE_TIMEOUT_MS, 10) || 3500));
-  const rounds = Math.max(1, Math.min(4, parseInt(process.env.LITE_GOOGLE_ROUNDS, 10) || 3));
-  const proxies = await googleExits();
+  // Proxyless has no exit pool to retry against, so one cheap HTTP attempt
+  // followed by the browser is enough; repeating it only adds latency.
+  // Proxyless mode renders on the host IP only: no exit pool is fetched and no
+  // proxy is offered to the transports.
+  const proxies = proxyless ? [] : await googleExits();
+  // Without a residential exit the plain HTTP transport is useless, so every
+  // round is a full browser render: fewer rounds, more exits per render.
+  const httpUseful = googleLite.httpIsUseful(proxies);
+  const rounds = proxyless
+    ? 1
+    : Math.max(1, Math.min(4, parseInt(process.env.LITE_GOOGLE_ROUNDS, 10) || (httpUseful ? 3 : 1)));
   const parser = PARSERS[engine] || PARSERS.google;
 
   for (let page = 0; page < maxPages; page += 1) {
@@ -844,14 +853,22 @@ async function googleLiteSearch({ engine, query, num, hl, gl, start, tbs, before
           timeoutMs,
           // Chromium is by far the most expensive transport, so it is only used
           // once the cheap ones have used up their rounds. Without this a
-          // single query could spend 12s per page inside the renderer.
-          allowChrome: lastRound,
+          // single query could spend 12s per page inside the renderer. When
+          // the pool holds no residential exit the plain HTTP transport is
+          // dead anyway, so the browser goes first instead of wasting a round.
+          allowChrome: lastRound || !httpUseful,
+          proxyless,
           // Reuse whatever worked for the previous page.
           prefer: transport,
+          browser,
+          deadlineAt,
         });
         break;
       } catch (caught) {
         err = caught;
+        // A blocked transport stays blocked: drop the pin so the next round
+        // rotates onto another exit instead of hammering the same one.
+        if (caught && caught.code === 'BLOCKED') transport = null;
       }
     }
     if (!pack) {
@@ -873,6 +890,13 @@ async function googleLiteSearch({ engine, query, num, hl, gl, start, tbs, before
   }
 
   if (results.length === 0) {
+    if (proxyless && lastErr && lastErr.code === 'BLOCKED') {
+      const e = new Error(
+        'Google blocked this host IP (proxyless). Set GOOGLE_CSE_KEY + GOOGLE_CSE_CX or route through a proxy.'
+      );
+      e.code = 'PROXYLESS_BLOCKED';
+      throw e;
+    }
     if (lastErr) throw lastErr;
     const e = new Error(`Engine "${engine}" returned no organic results on plain-HTTP page`);
     e.code = 'EMPTY_RESULTS';
@@ -887,7 +911,7 @@ async function googleLiteSearch({ engine, query, num, hl, gl, start, tbs, before
   };
 }
 
-async function fastLiteSearch({ engine, query, num = 10, hl = 'en', gl = 'us', start = 0, tbs, before, after, deadlineAt }) {
+async function fastLiteSearch({ engine, query, num = 10, hl = 'en', gl = 'us', start = 0, tbs, before, after, deadlineAt, proxyless = false, browser = null }) {
   const build = ENDPOINTS[engine];
   if (!build) {
     const e = new Error(`No lite endpoint for engine "${engine}"`);
@@ -896,7 +920,7 @@ async function fastLiteSearch({ engine, query, num = 10, hl = 'en', gl = 'us', s
   }
   const google = engine === 'google' || engine === 'google_lite';
   if (google) {
-    return googleLiteSearch({ engine, query, num, hl, gl, start, tbs, before, after, deadlineAt });
+    return googleLiteSearch({ engine, query, num, hl, gl, start, tbs, before, after, deadlineAt, proxyless, browser });
   }
   const kl = `${gl || 'us'}-${hl || 'en'}`;
   const parser = PARSERS[engine];

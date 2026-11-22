@@ -3,7 +3,7 @@
 const net = require('net');
 const { URL } = require('url');
 const { isGarbageUrl, isAiModeTitle } = require('./resultFilter');
-const { parseDork, isHostSiteTarget, stripOperator } = require('./dork');
+const { parseDork, isHostSiteTarget } = require('./dork');
 
 function envFlag(name, dflt) {
   const raw = process.env[name];
@@ -119,7 +119,9 @@ function buildSearchUrl({ q, num, start, hl, gl, proxy, viewport, tbs, before, a
   const dork = parseDork(query);
   const siteTargets = dork.site_targets;
   if (siteTargets.length === 1 && isHostSiteTarget(siteTargets[0])) {
-    query = stripOperator(query, 'site');
+    // The modern Google UI ignores "as_sitesearch": only the operator inside
+    // the query text filters the results. The parameter is kept as well, it
+    // costs nothing and the basic HTML interface honours it.
     p.set('as_sitesearch', siteTargets[0]);
   }
   const filetypes = []
@@ -128,7 +130,6 @@ function buildSearchUrl({ q, num, start, hl, gl, proxy, viewport, tbs, before, a
     .concat(dork.operators.mime || [])
     .filter(Boolean);
   if (filetypes.length === 1) {
-    query = stripOperator(query, 'filetype');
     p.set('as_filetype', String(filetypes[0]).replace(/^\./, '').toLowerCase());
   }
   p.set('q', query);
@@ -528,6 +529,13 @@ function filterResults(results) {
     if (r.displayedLink) item.displayedLink = String(r.displayedLink).trim();
     if (r.date) item.date = String(r.date).trim();
     if (Array.isArray(r.sitelinks) && r.sitelinks.length) item.sitelinks = r.sitelinks;
+    // The state of the destination has to survive the filter: the display URL
+    // of a hit is cut short, the redirect link is still open and the exact
+    // destination has to stay recognisable.
+    if (r.fallbackUrl) item.fallbackUrl = String(r.fallbackUrl);
+    if (r.gotoHref) item.gotoHref = String(r.gotoHref);
+    if (r.resolved) item.resolved = true;
+    if (r.plainUrl) item.plainUrl = true;
     // Same shape as the lite path and the Custom Search API: an explicit rank.
     item.rank = out.length + 1;
     out.push(item);

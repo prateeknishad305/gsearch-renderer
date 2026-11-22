@@ -7,6 +7,7 @@ const {
   engineSupport,
   adaptQuery,
   canonicalUrl,
+  unwrapTrackingUrl,
   dedupeResults,
   enforceDork,
   hostMatchesSite,
@@ -45,6 +46,37 @@ test('site targets are normalised to bare hosts', () => {
   assert.deepEqual(info.site_targets, ['example.com']);
 });
 
+test('negated site: is an exclusion, never a positive target', () => {
+  const info = parseDork('best api -site:reddit.com -site:www.quora.com');
+  assert.deepEqual(info.site_targets, []);
+  assert.deepEqual(info.excluded_site_targets, ['reddit.com', 'quora.com']);
+  assert.ok(info.exclusions.includes('site:reddit.com'));
+});
+
+test('stripping an operator never touches the negated one', () => {
+  const { stripOperator, stripDeadGoogleOperators } = require('../api/lib/dork');
+  assert.equal(
+    stripOperator('site:github.com -site:reddit.com rust', 'site', 'github.com'),
+    '-site:reddit.com rust',
+    'the excluded host has to stay a constraint'
+  );
+  assert.equal(
+    stripOperator('-site:reddit.com rust', 'site', 'github.com'),
+    '-site:reddit.com rust',
+    'a query without the target is left alone'
+  );
+  assert.equal(stripDeadGoogleOperators('cache:example.com rust'), 'rust');
+});
+
+test('enforceDork removes explicitly excluded sites', () => {
+  const info = parseDork('best api -site:reddit.com');
+  const rows = [
+    { url: 'https://www.reddit.com/r/api', title: 'reddit' },
+    { url: 'https://openai.com/api', title: 'openai' },
+  ];
+  assert.deepEqual(enforceDork(rows, info).map((r) => r.title), ['openai']);
+});
+
 test('engineSupport reports unsupported operators', () => {
   const info = parseDork('site:x.com inurl:login');
   assert.deepEqual(engineSupport('bing', info).unsupported, ['inurl']);
@@ -66,6 +98,36 @@ test('canonicalUrl strips fragments, tracking params and trailing slashes', () =
     'https://example.com/a?id=2'
   );
   assert.equal(canonicalUrl('not a url'), 'not a url');
+});
+
+test('unwrapTrackingUrl decodes Google, Bing, DuckDuckGo and Yahoo wrappers', () => {
+  assert.equal(
+    unwrapTrackingUrl('https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fa&sa=U'),
+    'https://example.com/a'
+  );
+  assert.equal(
+    unwrapTrackingUrl('https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fb'),
+    'https://example.com/b'
+  );
+  const bing = `https://www.bing.com/ck/a?!&&p=abc&u=a1${Buffer.from('https://example.com/c').toString('base64url')}`;
+  assert.equal(unwrapTrackingUrl(bing), 'https://example.com/c');
+  assert.equal(
+    unwrapTrackingUrl(
+      'https://r.search.yahoo.com/_ylt=x/RV=2/RE=1/RO=10/RU=https%3a%2f%2fexample.com%2fd/RK=2/RS=x-'
+    ),
+    'https://example.com/d'
+  );
+});
+
+test('enforceDork sees through click trackers for site: and filetype:', () => {
+  const info = parseDork('site:reddit.com filetype:pdf');
+  const g = (u) => `https://www.google.com/url?q=${encodeURIComponent(u)}&sa=U`;
+  const rows = [
+    { url: g('https://www.reddit.com/r/x/document.pdf'), title: 'ok' },
+    { url: g('https://www.reddit.com/r/x/page.html'), title: 'wrongext' },
+    { url: g('https://openai.com/a.pdf'), title: 'offsite' },
+  ];
+  assert.deepEqual(enforceDork(rows, info).map((r) => r.title), ['ok']);
 });
 
 test('hostMatchesSite accepts subdomains of the target', () => {
@@ -99,17 +161,35 @@ test('enforceDork keeps .com hosts for site:.com', () => {
   assert.deepEqual(enforceDork(rows, info).map((r) => r.title), ['ok', 'root']);
 });
 
-test('enforceDork drops results outside site: and filetype:', () => {
+test('enforceDork keeps in-site results but drops a wrong extension', () => {
   const info = parseDork('site:github.com filetype:md "readme"');
   const rows = [
     { url: 'https://github.com/org/repo/blob/main/README.md', title: 'ok' },
     { url: 'https://pages.github.com/x/README.md', title: 'sub' },
     { url: 'https://openai.com/index', title: 'offsite' },
     { url: 'https://github.com/org/repo', title: 'noext' },
+    { url: 'https://github.com/org/repo/blob/main/index.html', title: 'wrongext' },
     { url: 'https://wikipedia.org/wiki/GitHub', title: 'wiki' },
   ];
   const out = enforceDork(rows, info);
-  assert.deepEqual(out.map((r) => r.title), ['ok', 'sub']);
+  assert.deepEqual(out.map((r) => r.title), ['ok', 'sub', 'noext']);
+});
+
+test('filetype:pdf keeps extensionless document URLs', () => {
+  const info = parseDork('filetype:pdf rust language');
+  const rows = [
+    { url: 'https://arxiv.org/pdf/2301.00001', title: 'arxiv' },
+    { url: 'https://example.com/download?id=42', title: 'download' },
+    { url: 'https://example.com/view?format=pdf', title: 'query' },
+    { url: 'https://example.com/paper.pdf', title: 'ext' },
+    { url: 'https://example.com/page.html', title: 'html' },
+  ];
+  assert.deepEqual(enforceDork(rows, info).map((r) => r.title), [
+    'arxiv',
+    'download',
+    'query',
+    'ext',
+  ]);
 });
 
 test('enforceDork keeps results when there is no site constraint', () => {

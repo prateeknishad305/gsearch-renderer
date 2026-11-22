@@ -1,5 +1,6 @@
 'use strict';
 
+const os = require('os');
 const { launchBrowser, newSearchContext, parseProxy, stealthMarkup, resolveUA, DESKTOP_UA } = require('./browser');
 
 function intEnv(name, dflt) {
@@ -14,9 +15,19 @@ function intEnvZero(name, dflt) {
   return Number.isFinite(v) && v >= 0 ? v : dflt;
 }
 
+function cpuCount() {
+  try {
+    return Math.max(1, os.cpus().length);
+  } catch {
+    return 2;
+  }
+}
+
 const IDLE_MS = intEnvZero('BROWSER_IDLE_MS', 0);
 const serverless = !!(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.AWS_EXECUTION_ENV);
-const WORKERS = intEnv('BROWSER_WORKERS', intEnv('MAX_CONTEXTS', serverless ? 1 : 4));
+// One browser context per core is the sweet spot: more of them only makes the
+// renders slower, fewer of them leaves cores idle.
+const WORKERS = intEnv('BROWSER_WORKERS', intEnv('MAX_CONTEXTS', serverless ? 1 : Math.max(1, Math.min(4, cpuCount()))));
 const MAX_CONTEXTS = WORKERS;
 
 const cache = new Map();
@@ -124,7 +135,7 @@ async function getBrowser({ disableHttp2 = false, browser: browserName } = {}) {
 }
 
 async function newContext(browser, { proxy, hl, gl, google, browser: browserName, javascript } = {}) {
-  const { context } = await newSearchContext({ proxy, hl, gl, browser });
+  const { context } = await newSearchContext({ proxy, hl, gl, browser, flavor: browserName });
   return context;
 }
 

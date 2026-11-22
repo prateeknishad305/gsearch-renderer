@@ -32,10 +32,13 @@ test('firstOk rejects when every attempt fails then rotates', async () => {
   );
 });
 
-test('raceWidth defaults to 4 and stays in 1..16', () => {
+test('raceWidth follows the core count and stays in 1..16', () => {
+  const os = require('os');
   const prev = process.env.PROXY_RACE;
   delete process.env.PROXY_RACE;
-  assert.equal(raceWidth(), 4);
+  const cores = Math.max(1, os.cpus().length);
+  assert.equal(raceWidth(), Math.max(1, Math.min(4, cores)));
+  assert.ok(raceWidth() >= 1 && raceWidth() <= 16);
   process.env.PROXY_RACE = '12';
   assert.equal(raceWidth(), 12);
   process.env.PROXY_RACE = '99';

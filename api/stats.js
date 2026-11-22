@@ -22,6 +22,7 @@ module.exports = async (req, res) => {
     google_ip: require('./lib/googleIp').snapshot(),
     google_session: require('./lib/googleSession').snapshot(),
     google_lock: require('./lib/googleLock').stats(),
+    goto_pool: require('./lib/gotoPool').stats(),
     google_fixes: require('./lib/google').FIXES.length,
     pool: poolInfo(),
     browser: browserStats(),

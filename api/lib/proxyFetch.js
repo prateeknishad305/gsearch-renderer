@@ -53,7 +53,13 @@ function checkConnect(proxy, timeoutMs, host) {
       timeout: timeoutMs,
       headers: (() => {
         const auth = proxyAuthHeader(u);
-        return auth ? { 'Proxy-Authorization': auth } : {};
+        const target = String(host || 'example.com:443');
+        // The Host header is required for CONNECT: without it the proxy
+        // answers 400 and the exit looks like it cannot tunnel.
+        return {
+          Host: target,
+          ...(auth ? { 'Proxy-Authorization': auth } : {}),
+        };
       })(),
     });
     const done = (ok) => {

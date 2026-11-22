@@ -31,6 +31,7 @@ const { parseDork, engineSupport, adaptQuery, dedupeResults, enforceDork, isHost
 const circuit = require('./lib/circuit');
 const stats = require('./lib/stats');
 const g = require('./lib/google');
+const gotoPool = require('./lib/gotoPool');
 const googleIp = require('./lib/googleIp');
 const proxyRace = require('./lib/proxyRace');
 const googleCse = require('./lib/googleCse');
@@ -168,6 +169,19 @@ function withGoogleLiteFallback(list) {
   return list.slice();
 }
 
+// True when the lite transport would have to render in a browser anyway. In
+// that case the lite pass and the full Google render do the same work twice,
+// so the full render is used directly.
+function liteNeedsBrowser() {
+  try {
+    const gl = require('./lib/googleLite');
+    const { getLivePool } = require('./lib/proxyFetch');
+    return !gl.httpIsUseful(getLivePool());
+  } catch {
+    return false;
+  }
+}
+
 function withFallbacks(list) {
   const out = withGoogleLiteFallback(list);
   if (!autoFallbackEnabled()) return out;
@@ -214,9 +228,15 @@ function requestTimeoutMs() {
   return intEnv('PROXY_WINDOW_MS', 18000);
 }
 
-function searchBudgetMs() {
-  const v = parseInt(process.env.SEARCH_BUDGET_MS, 10);
-  if (Number.isFinite(v) && v > 0) return v;
+// The Google render path needs a browser launch, the SERP itself and the
+// redirect resolution of the encrypted links, which does not fit in the short
+// window the plain HTTP engines use.
+function searchBudgetMs(engine) {
+  const explicit = parseInt(process.env.SEARCH_BUDGET_MS, 10);
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  const requested = parseInt(process.env.REQUEST_TIMEOUT, 10);
+  if (Number.isFinite(requested) && requested > 0) return requested;
+  if (isGoogleEngine(engine)) return intEnv('GOOGLE_SEARCH_BUDGET_MS', 75000);
   return requestTimeoutMs();
 }
 
@@ -289,7 +309,7 @@ function buildTries(explicitProxy, proxyless, engine, stickyKey) {
 
 // Runs one engine, optionally across multiple result pages, merging unique URLs.
 // autoPages=true keeps fetching until `num` unique URLs (or MAX_PAGES).
-async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en', gl = 'us', proxy, debug, autoPages = false, proxyless = false, liteOnly = false, renderOnly = false, browser, deadlineAt, tbs, before, after }) {
+async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en', gl = 'us', proxy, debug, autoPages = false, proxyless = false, liteOnly = false, renderOnly = false, browser, browserReq, deadlineAt, tbs, before, after }) {
   const pageCount = Math.min(Math.max(1, pages), MAX_PAGES);
   const step = pageStep(engine, num);
   const perPage = perPageNum(engine, num);
@@ -298,14 +318,26 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
   if (engine === 'google_lite' || engine === 'mojeek') liteOnly = true;
   if (engine === 'chrome') renderOnly = true;
 
+  // Google renders through the same browser the lite path uses. Datacenter
+  // exits get the interstitial from Chromium far more often, so the default is
+  // picked from what is installed (Camoufox) unless the caller asked for a
+  // specific flavour.
+  const renderBrowser = isGoogleEngine(engine)
+    ? require('./lib/googleLite').pickRenderBrowser(browserReq)
+    : browser;
+
   // Started before the SERP request so the two run in parallel.
   const enrich = googleEnrich(engine, query, hl, gl);
 
   const deadline = Math.min(
-    Date.now() + requestTimeoutMs(),
-    deadlineAt || Date.now() + requestTimeoutMs()
+    Date.now() + searchBudgetMs(engine),
+    deadlineAt || Date.now() + searchBudgetMs(engine)
   );
   const dorkQuery = parseDork(query).has_operators;
+  // Proxyless is opt-in per request and can be forced for Google with
+  // GOOGLE_PROXYLESS=1. It renders on the host IP instead of the exit pool.
+  const effectiveProxyless =
+    proxyless || (isGoogleEngine(engine) && String(process.env.GOOGLE_PROXYLESS || '0') !== '0');
 
   // Official Google Custom Search JSON API: datacenter-friendly, no proxies.
   // Used as the primary Google path when GOOGLE_CSE_KEY + GOOGLE_CSE_CX are set.
@@ -331,15 +363,24 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
     }
   }
 
-  const tryLite = !renderOnly && (liteOnly || (!debug && liteEnabled(engine)));
+  const tryLite =
+    !renderOnly &&
+    !(!liteOnly && isGoogleEngine(engine) && liteNeedsBrowser()) &&
+    (liteOnly || (!debug && liteEnabled(engine)));
   let liteAttempted = false;
   if (tryLite && Date.now() + 2500 < deadline) {
     liteAttempted = true;
     try {
-      const litePromise = fastLiteSearch({ engine, query, num: cap, hl, gl, start, tbs, before, after });
+      const litePromise = fastLiteSearch({ engine, query, num: cap, hl, gl, start, tbs, before, after, proxyless: effectiveProxyless, browser: renderBrowser, deadlineAt: deadline });
       // Operator queries are soft-blocked by Google far more often, so they
       // get a shorter slice of the budget and hand the rest to DDG/Bing.
-      const liteBudget = Math.max(2500, Math.min(dorkQuery ? 9000 : Infinity, deadline - Date.now()));
+      // The lite path is only the fast fallback for the full Google engine, so
+      // it never gets more than a part of the window: the browser render needs
+      // the rest to launch and to resolve the encrypted links.
+      const remaining = deadline - Date.now();
+      const liteBudget = liteOnly
+        ? remaining
+        : Math.max(2500, Math.min(dorkQuery ? 9000 : 6000, Math.floor(remaining * 0.4)));
       const lite = await withDeadline(litePromise, liteBudget, 'TIMEOUT');
       if (lite.results && lite.results.length) {
         circuit.record(engine, 'OK');
@@ -400,7 +441,7 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
     let localAttempts = 0;
     let err = lastErr;
     let pageExtras = null;
-    const candidates = buildTries(proxy, proxyless, engine, stickyKey);
+    const candidates = buildTries(proxy, effectiveProxyless, engine, stickyKey);
     if (!candidates.length) {
       const e = new Error('no usable proxy or direct exit');
       e.code = 'NO_ATTEMPT';
@@ -446,7 +487,7 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
       }
       localAttempts += 1;
       try {
-        const r = await runQuery({ engine, query, num: perPage, start: offset, hl, gl, proxy: candidate, debug, browser, tbs, before, after });
+        const r = await runQuery({ engine, query, num: perPage, start: offset, hl, gl, proxy: candidate, debug, browser: renderBrowser, tbs, before, after, deadlineAt: deadline });
         if (candidate) googleIp.record(candidate, 'OK');
         return { pageResults: r.results, used: candidate, dur: r.duration_ms, extras: r.extras || null };
       } catch (caught) {
@@ -476,13 +517,13 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
         }
       }
     }
-    if (!pageResults && proxyless && isNetFail(err) && String(process.env.PROXYLESS_STRICT || '0') !== '1') {
+    if (!pageResults && effectiveProxyless && isNetFail(err) && String(process.env.PROXYLESS_STRICT || '0') !== '1') {
       for (const candidate of buildTries(null, false, engine, stickyKey)) {
         if (Date.now() > deadline) break;
         if (candidate == null) continue;
         localAttempts += 1;
         try {
-        const r = await runQuery({ engine, query, num: perPage, start: offset, hl, gl, proxy: candidate, debug, browser, tbs, before, after });
+        const r = await runQuery({ engine, query, num: perPage, start: offset, hl, gl, proxy: candidate, debug, browser: renderBrowser, tbs, before, after, deadlineAt: deadline });
           pageResults = r.results;
           dur = r.duration_ms;
           used = candidate;
@@ -548,6 +589,19 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
       }
       if (one.pageResults.length === 0) break;
       if (autoPages && merged.length >= num) break;
+    }
+  }
+
+  // The links of the previous render of this query may still have been open:
+  // the pool holds their destinations and tops the page up.
+  if (isGoogleEngine(engine) && merged.length < cap) {
+    const poolKey = gotoPool.queryKey({ query, hl, gl });
+    const pooled = gotoPool.extra(poolKey, merged, cap - merged.length);
+    for (const item of pooled) {
+      if (item.url && !seen.has(item.url)) {
+        seen.add(item.url);
+        merged.push(item);
+      }
     }
   }
 
@@ -706,6 +760,10 @@ async function handleSearch(req, res) {
   const gl = String(req.query.gl || 'us').slice(0, 8);
   const proxy = String(req.query.proxy || '').trim();
   const browser = require('./lib/browserFlavor').normalizeFlavor(req.query.browser || req.query.ua);
+  // The raw flavour request is kept separately: the lite path decides on its
+  // own browser (Camoufox survives datacenter blocks far better than
+  // Chromium) unless the caller explicitly asked for one.
+  const browserReq = String(req.query.browser || req.query.ua || '').trim();
   const debug = req.query.debug === '1';
   const explain = req.query.explain === '1';
   const proxyless = req.query.proxyless === '1' || req.query.proxyless === 'true';
@@ -782,7 +840,7 @@ async function handleSearch(req, res) {
       engineList.map(async (engine) => {
         try {
           const engineQuery = dorkMode ? adaptQuery(q, engine) : q;
-          const r = await searchEngine({ engine, query: engineQuery, num, pages, start, hl, gl, proxy, debug, autoPages, proxyless, liteOnly, renderOnly, browser, deadlineAt: Date.now() + searchBudgetMs(), tbs, before, after });
+          const r = await searchEngine({ engine, query: engineQuery, num, pages, start, hl, gl, proxy, debug, autoPages, proxyless, liteOnly, renderOnly, browser, browserReq, deadlineAt: Date.now() + searchBudgetMs(engine), tbs, before, after });
           let results = shodanOptionsActive(shodanOpts)
             ? applyShodanOptions(r.results, shodanOpts)
             : r.results;
@@ -854,7 +912,10 @@ async function handleSearch(req, res) {
   let lastErr = new Error('no engine produced a result');
   // Set when an engine returned hits that the dork/domain filters removed.
   let dorkFilteredOut = false;
-  const deadlineAt = Date.now() + searchBudgetMs();
+  // The budget depends on the engine: the Google engines need a browser render
+  // plus the resolution of the encrypted links, which does not fit in the short
+  // window the plain HTTP engines use.
+  const deadlineAt = Date.now() + searchBudgetMs(requested);
   let prevEngine = null;
   for (let ei = 0; ei < tryList.length; ei += 1) {
     const engine = tryList[ei];
@@ -872,7 +933,7 @@ async function handleSearch(req, res) {
     const engineDeadline = Math.min(deadlineAt, startedAt + Math.max(4000, deadlineAt - startedAt - reserve));
     try {
       const engineQuery = dorkMode ? adaptQuery(q, engine) : q;
-      const r = await searchEngine({ engine, query: engineQuery, num, pages, start, hl, gl, proxy, debug, autoPages, proxyless, liteOnly, renderOnly, browser, deadlineAt: engineDeadline, tbs, before, after });
+      const r = await searchEngine({ engine, query: engineQuery, num, pages, start, hl, gl, proxy, debug, autoPages, proxyless, liteOnly, renderOnly, browser, browserReq, deadlineAt: engineDeadline, tbs, before, after });
       const fetched = (r.results || []).length;
       let results = shodanOptionsActive(shodanOpts)
         ? applyShodanOptions(r.results, shodanOpts)
@@ -943,13 +1004,16 @@ async function handleSearch(req, res) {
         };
       }
       stats.recordSearch({ engine, ok: true, source: r.source, duration_ms: Date.now() - t0, code: 'OK' });
-      if (useCache && results.length) cache.set(cacheKey, body);
+      // A fallback answer is not the answer the caller asked for: caching it
+      // would serve another engine's results under the requested engine name.
+      if (useCache && results.length && engine === requested) cache.set(cacheKey, body);
       return send(res, body);
     } catch (err) {
       attemptsDetail.push({
         engine,
         success: false,
         code: publicCode(err && err.code),
+        error_code: (err && err.code) || 'ERROR',
         duration_ms: Date.now() - startedAt,
       });
       if (err && err.code === 'UNKNOWN_ENGINE') {

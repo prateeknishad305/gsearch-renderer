@@ -1,7 +1,8 @@
 'use strict';
 
 const { withPage } = require('./browserPool');
-const { ENGINES, detectBlock, resolveGoogleRedirects } = require('./engines');
+const { ENGINES, detectBlock, resolveGoogleRedirects, resolveGoogleRedirectsPlain } = require('./engines');
+const gotoPool = require('./gotoPool');
 const { toShodanHost } = require('./shodanShape');
 const { enrichShodanHosts } = require('./internetdb');
 const g = require('./google');
@@ -25,7 +26,38 @@ function unpackParse(raw) {
   return { results: [], extras: null };
 }
 
-async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, proxy, start }) {
+// Reads the destinations of the encrypted Google redirect links.
+//
+// The plain transport is tried first: it asks the redirect endpoint over HTTPS
+// through the same exit, which is quick and does not need the browser. The
+// links it cannot read are handed to the browser context, which has the
+// cookies of the render.
+async function resolveGotoLinks({ context, proxy, results, num, deadlineAt }) {
+  if (!g.followGoto()) return results;
+  const list = Array.isArray(results) ? results : [];
+  if (!list.length) return list;
+  const limit = num * 2;
+  const plainBudget = intEnv('GOTO_PLAIN_BUDGET_MS', 6000);
+  const now = Date.now();
+  const plainDeadline = Math.min(
+    Number.isFinite(deadlineAt) ? deadlineAt : now + plainBudget,
+    now + plainBudget
+  );
+  let out = list;
+  if (String(process.env.GOTO_DEBUG || '0') === '1') {
+    const links = list.filter((r) => /^\/(?:goto|url)\?/i.test(String(r.url || ''))).length;
+    console.error(`[goto] plain start links=${links} budget=${plainBudget} proxy=${proxy ? 'yes' : 'no'}`);
+  }
+  if (proxy) {
+    out = await resolveGoogleRedirectsPlain(proxy, out, limit, {
+      deadlineAt: plainDeadline,
+      budgetMs: plainBudget,
+    });
+  }
+  return resolveGoogleRedirects(context, out, limit, { deadlineAt });
+}
+
+async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, proxy, start, deadlineAt, poolKey }) {
   const t0 = Date.now();
   const google = engine === 'google' || engine === 'google_lite' || engine === 'chrome';
 
@@ -145,14 +177,18 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
 
   let clean = [];
   let extras = null;
+  let openGoto = [];
   if (!navError) {
     for (let pass = 0; pass <= (cfg.scroll || 0); pass++) {
       const pack = unpackParse(await page.evaluate(cfg.parse).catch(() => []));
       let results = pack.results;
       if (pack.extras && !extras) extras = pack.extras;
       if (google) {
-        if (g.followGoto()) results = await resolveGoogleRedirects(context, results, num * 2);
+        results = await resolveGotoLinks({ context, proxy, results, num, deadlineAt });
         results = g.filterResults(results);
+        results = await require('./googleExtract').enrichPlainUrls(page, results);
+        results = gotoPool.fill(poolKey, results);
+        openGoto = gotoPool.pending(results);
       }
       clean = (Array.isArray(results) ? results : []).filter(
         (r) => r && /^https?:\/\//i.test(r.url || '') && (r.title || '').trim()
@@ -206,8 +242,11 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
         const pack2 = unpackParse(await page.evaluate(cfg.parse).catch(() => []));
         let results = pack2.results;
         if (pack2.extras && !extras) extras = pack2.extras;
-        if (g.followGoto()) results = await resolveGoogleRedirects(context, results, num * 2);
+        results = await resolveGotoLinks({ context, proxy, results, num, deadlineAt });
         results = g.filterResults(results);
+        results = await require('./googleExtract').enrichPlainUrls(page, results);
+        results = gotoPool.fill(poolKey, results);
+        openGoto = gotoPool.pending(results);
         clean = (Array.isArray(results) ? results : []).filter(
           (r) => r && /^https?:\/\//i.test(r.url || '') && (r.title || '').trim()
         );
@@ -281,11 +320,11 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
       .catch(() => '');
   }
 
-  return { results: clean, duration_ms: Date.now() - t0, debugHtml, extras };
+  return { results: clean, duration_ms: Date.now() - t0, debugHtml, extras, openGoto };
 }
 
 async function runQuery(opts) {
-  const { engine, query, num = 10, start = 0, hl = 'en', gl = 'us', proxy, debug, browser, tbs, before, after } = opts;
+  const { engine, query, num = 10, start = 0, hl = 'en', gl = 'us', proxy, debug, browser, tbs, before, after, deadlineAt } = opts;
   const cfg = ENGINES[engine];
   if (!cfg) {
     const e = new Error(`Unknown engine "${engine}". Available: ${Object.keys(ENGINES).join(', ')}`);
@@ -295,6 +334,7 @@ async function runQuery(opts) {
   const google = engine === 'google' || engine === 'google_lite' || engine === 'chrome';
   const url = cfg.url({ q: query, num, start, hl, gl, proxy, tbs, before, after });
   const navMs = google ? g.navTimeoutMs() : NAV_TIMEOUT_MS;
+  const poolKey = google ? gotoPool.queryKey({ query, hl, gl }) : '';
 
   const exec = async () =>
     withPage({ proxy, hl, gl, google, navMs, browser }, async (page, context) =>
@@ -309,6 +349,8 @@ async function runQuery(opts) {
         debug,
         proxy,
         start,
+        deadlineAt,
+        poolKey,
       })
     );
 
@@ -324,8 +366,9 @@ async function runQuery(opts) {
   if (jitter) await new Promise((r) => setTimeout(r, jitter));
 
   const held = await lock.acquire(proxy);
+  let out = null;
   try {
-    return await exec();
+    out = await exec();
   } catch (err) {
     ip.record(proxy, err && err.code ? err.code : 'ERROR');
     if (err && (err.code === 'BLOCKED' || err.code === 'CIRCUIT_OPEN')) session.drop(proxy);
@@ -333,6 +376,16 @@ async function runQuery(opts) {
   } finally {
     held.release();
   }
+  // The links that are still open keep being resolved in the background: the
+  // destinations land in the pool and the next request for the same query
+  // picks them up.
+  if (out && out.openGoto && out.openGoto.length) {
+    gotoPool.record(poolKey, out.results);
+    gotoPool.schedule({ key: poolKey, items: out.openGoto, proxy });
+  } else if (out && out.results && out.results.length) {
+    gotoPool.record(poolKey, out.results);
+  }
+  return out;
 }
 
 module.exports = { runQuery, renderOnPage };

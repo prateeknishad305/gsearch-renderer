@@ -238,9 +238,10 @@ function stealthMarkup() {
   } catch {}
 }
 
-async function newSearchContext({ proxy, hl, gl, browser: existingBrowser } = {}) {
+async function newSearchContext({ proxy, hl, gl, browser: existingBrowser, flavor } = {}) {
   const browser = existingBrowser || await launchBrowser({ disableHttp2: !!proxy });
-  const ua = await resolveUA(browser, DESKTOP_UA, 'chromium');
+  const flavorId = require('./browserFlavor').normalizeFlavor(flavor);
+  const ua = await resolveUA(browser, DESKTOP_UA, flavorId);
   // Coherent, low-risk UA masking. The masked identity is derived from the real
   // browser (same version), and is applied natively through Playwright's
   // `userAgent` option, so the HTTP header and navigator.userAgent stay
@@ -248,7 +249,7 @@ async function newSearchContext({ proxy, hl, gl, browser: existingBrowser } = {}
   // opt-in (UA_MASK_HEADERS=1 / UA_MASK_JS=1) because Google treats identity
   // overrides that differ from the real binary as "unusual traffic".
   const useUaMask = String(process.env.UA_MASK || '1') !== '0';
-  const profile = useUaMask ? uaMask.profileFrom({ ua, flavorId: 'chromium', langs: ['en-US', 'en'] }) : null;
+  const profile = useUaMask ? uaMask.profileFrom({ ua, flavorId, langs: ['en-US', 'en'] }) : null;
   const opts = {
     locale: 'en-US',
     timezoneId: 'America/New_York',

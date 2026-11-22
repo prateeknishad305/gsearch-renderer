@@ -39,6 +39,24 @@ async function extractGoogle(page) {
   }
 }
 
+// Resolves Google's encrypted "/goto?url=..." links to their real destination.
+async function resolveGotoLinks(context, items, deadlineAt) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.some((r) => r && /^\/(?:goto|url)\?/i.test(r.url || ''))) return list;
+  const { resolveGoogleRedirects } = require('./engines');
+  try {
+    const resolved = await resolveGoogleRedirects(context, list, list.length, { deadlineAt });
+    const { cleanUrl } = require('./googleExtract');
+    return resolved.map((r) => {
+      if (!r || !/^https?:\/\//i.test(r.url || '')) return r;
+      const clean = cleanUrl(r.url);
+      return clean ? { ...r, url: clean } : r;
+    });
+  } catch {
+    return list;
+  }
+}
+
 async function extractMojeek(page) {
   return page
     .evaluate(() => {
@@ -86,7 +104,13 @@ function itemsToHtml(site, items) {
 
 function isBlocked(site, page, html) {
   const loc = page.url() || '';
-  if (site === 'google') return /\/sorry\//i.test(loc);
+  if (site === 'google') {
+    if (/\/sorry\//i.test(loc)) return true;
+    // Google serves the bot check without the /sorry/ path on some exits.
+    const low = String(html || '').toLowerCase();
+    if (/our systems have detected unusual traffic|g-recaptcha|recaptcha\/api\.js/.test(low)) return true;
+    return false;
+  }
   const low = String(html || '').toLowerCase();
   if (/^captcha$/i.test((page._lastTitle || ''))) return true;
   if (/<title>\s*captcha\s*<\/title>/i.test(html || '')) return true;
@@ -95,7 +119,7 @@ function isBlocked(site, page, html) {
   return false;
 }
 
-async function runSearch(page, site, url, timeout) {
+async function runSearch(page, context, site, url, timeout, deadlineAt, gotoBudget) {
   await page.route('**/*', (route) => {
     const t = route.request().resourceType();
     if (t === 'image' || t === 'media' || t === 'font') return route.abort();
@@ -116,7 +140,19 @@ async function runSearch(page, site, url, timeout) {
     e.code = 'BLOCKED';
     throw e;
   }
-  if (site === 'mojeek' && (/^captcha$/i.test(title) || /altcha/i.test(title))) {
+  if (site === 'google') {
+    // The bot check is sometimes served without the /sorry/ path and it does
+    // contain headings. Reading the visible text is cheap and stops those
+    // pages from being parsed as if they were results.
+    const bodyText = await page
+      .evaluate(() => (document.body ? document.body.innerText.slice(0, 2500) : ''))
+      .catch(() => '');
+    if (/our systems have detected unusual traffic|to continue, please type the characters|enable javascript on your web browser/i.test(bodyText)) {
+      const e = new Error('sorry');
+      e.code = 'BLOCKED';
+      throw e;
+    }
+  }  if (site === 'mojeek' && (/^captcha$/i.test(title) || /altcha/i.test(title))) {
     const e = new Error('captcha');
     e.code = 'BLOCKED';
     throw e;
@@ -128,9 +164,19 @@ async function runSearch(page, site, url, timeout) {
     }
   } else {
     const pack = await extractGoogle(page);
-    const items = (pack && pack.results) || [];
+    let items = (pack && pack.results) || [];
     if (items.length) {
-      const { itemsToHtml: toHtml, extrasComment } = require('./googleExtract');
+      // Modern Google encrypts the destination behind "/goto?url=...". The
+      // redirect resolves to the real URL, so the hits keep their exact path
+      // instead of a truncated display URL.
+      // The resolution gets its own deadline: it has to end before the outer
+      // timeout, otherwise the page is thrown away although the SERP itself was
+      // already there. A link that stays unresolved keeps its display URL.
+      const budget = Number.isFinite(gotoBudget) && gotoBudget > 0 ? gotoBudget : 30000;
+      const gotoDeadline = Math.min(deadlineAt || Date.now() + budget, Date.now() + budget) - 1000;
+      items = await resolveGotoLinks(context, items, gotoDeadline);
+      const { itemsToHtml: toHtml, extrasComment, cleanUrl, enrichPlainUrls } = require('./googleExtract');
+      items = await enrichPlainUrls(page, items);
       return {
         status: status || 200,
         html: toHtml(items) + extrasComment(pack.extras),
@@ -165,7 +211,7 @@ function hasHits(html, engine) {
   return /<h3/i.test(html) || /<cite/i.test(html);
 }
 
-async function fetchHtml(url, { proxy, timeoutMs, engine, allowDirect = true } = {}) {
+async function fetchHtml(url, { proxy, timeoutMs, engine, allowDirect = true, browser, deadlineAt = 0 } = {}) {
   if (!fetchOn()) {
     const e = new Error('chrome fetch off');
     e.code = 'SKIP';
@@ -180,8 +226,17 @@ async function fetchHtml(url, { proxy, timeoutMs, engine, allowDirect = true } =
   }
   const timeout = Math.max(8000, timeoutMs || intEnv('CHROME_FETCH_MS', 8000));
   const site = siteOf(engine);
+  // The encrypted links are resolved after the render, so the outer timeout
+  // has to cover the navigation and the redirect resolution together.
+  const gotoBudget = intEnv('GOTO_BUDGET_MS', 50000);
+  // The outer timeout follows the deadline of the request: the render itself
+  // can take longer than the navigation timeout, and the redirect resolution
+  // has to stop before this timeout hits.
+  const totalMs = deadlineAt
+    ? Math.max(timeout + 2000, deadlineAt - Date.now() - 500)
+    : timeout + gotoBudget + 6000;
   const r = await withPage(
-    { proxy, google: site === 'google', hl: 'en', gl: 'us', navMs: timeout },
+    { proxy, google: site === 'google', hl: 'en', gl: 'us', navMs: timeout, browser },
     async (page, context) => {
       if (site === 'google') {
         await context.addCookies(g.cookiesFor()).catch(() => {});
@@ -193,7 +248,7 @@ async function fetchHtml(url, { proxy, timeoutMs, engine, allowDirect = true } =
           ])
           .catch(() => {});
       }
-      return withTimeout(runSearch(page, site, url, timeout), timeout + 3000, 'TIMEOUT');
+      return withTimeout(runSearch(page, context, site, url, timeout, deadlineAt, gotoBudget), totalMs, 'TIMEOUT');
     }
   );
   if (r && (hasHits(r.html, engine) || (r.results && r.results.length))) return r;

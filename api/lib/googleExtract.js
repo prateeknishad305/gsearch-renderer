@@ -106,6 +106,26 @@ function hostLooksReal(host) {
   return /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/i.test(h) && !/\s/.test(h) && h.length < 80;
 }
 
+// Modern Google SERP links are encrypted: the anchor points at
+// "/goto?url=CAES..." and the destination only appears in the Location header
+// of the redirect. Such a link has to be kept as a relative redirect so the
+// caller can resolve it, instead of being thrown away.
+function googleRedirectHref(href) {
+  const raw = decodeEntities(String(href || '').trim());
+  if (!raw) return '';
+  if (/^\/(?:goto|url)\?/i.test(raw)) return raw;
+  try {
+    const u = new URL(raw, 'https://www.google.com');
+    const host = String(u.hostname || '').toLowerCase();
+    if ((host === 'google.com' || host.endsWith('.google.com')) && /^\/(?:goto|url)\/?$/i.test(u.pathname)) {
+      return `${u.pathname}${u.search}`;
+    }
+  } catch {
+    /* not a URL */
+  }
+  return '';
+}
+
 function indexOfPath(title) {
   const m = String(title || '').match(/^index\s+of\s+(\/[\w.~+/-]*)/i);
   if (!m) return '';
@@ -153,7 +173,12 @@ function citeToUrl(cite) {
     if (direct && !skipHost(direct)) return direct;
   }
   const truncated = /\.{3}|…/.test(t);
-  const parts = t.split(/\s*[›>]\s*/).map((s) => s.trim()).filter((s) => s && s !== '...' && s !== '…');
+  const raw = t.split(/\s*[›>]\s*/).map((s) => s.trim());
+  // An elided segment in the middle ("host › … › tail") means that the
+  // visible segments are the tail of the path, not its beginning: they cannot
+  // be used as a prefix.
+  const elidedAt = raw.findIndex((s, i) => i > 0 && (s === '...' || s === '…') && i < raw.length - 1);
+  const parts = raw.filter((s) => s && s !== '...' && s !== '…');
   let hostPart = parts[0] || '';
   if (!hostPart) return '';
   const hostHasScheme = /^https?:\/\//i.test(hostPart);
@@ -163,7 +188,11 @@ function citeToUrl(cite) {
   }
   hostPart = hostPart.replace(/^https?:\/\//i, '').split('/')[0];
   if (!hostLooksReal(hostPart)) return '';
-  const pathParts = truncated ? [] : parts.slice(1).map((p) => p.replace(/^\/+/, '')).filter(Boolean);
+  let pathParts = parts.slice(1).map((p) => p.replace(/^\/+/, '')).filter(Boolean);
+  if (elidedAt >= 0) pathParts = [];
+  // The display URL is cut on the last segment only, so the segments before it
+  // are still exact and worth keeping.
+  if (truncated && pathParts.length) pathParts = pathParts.slice(0, -1);
   const path = pathParts.length ? `/${pathParts.join('/')}` : '/';
   try {
     const u = new URL(`https://${hostPart.replace(/^\/+/, '')}`);
@@ -430,6 +459,26 @@ function pagePack() {
     return /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/i.test(h) && !/\s/.test(h) && h.length < 80;
   }
 
+  // Modern Google SERP links are encrypted: the anchor points at
+  // "/goto?url=CAES..." and the destination only appears in the Location header
+  // of the redirect. Such a link has to be kept as a relative redirect so the
+  // caller can resolve it, instead of being thrown away.
+  function googleRedirectHref(href) {
+    const raw = String(href || '').trim();
+    if (!raw) return '';
+    if (/^\/(?:goto|url)\?/i.test(raw)) return raw;
+    try {
+      const u = new URL(raw, 'https://www.google.com');
+      const host = String(u.hostname || '').toLowerCase();
+      if ((host === 'google.com' || host.endsWith('.google.com')) && /^\/(?:goto|url)\/?$/i.test(u.pathname)) {
+        return `${u.pathname}${u.search}`;
+      }
+    } catch {
+      /* not a URL */
+    }
+    return '';
+  }
+
   function citeToUrl(cite) {
     const t = String(cite || '').replace(/\s+/g, ' ').trim();
     if (!t) return '';
@@ -438,7 +487,12 @@ function pagePack() {
       if (direct) return direct;
     }
     const truncated = /\.{3}|…/.test(t);
-    const parts = t.split(/\s*[›>]\s*/).map((s) => s.trim()).filter((s) => s && s !== '...' && s !== '…');
+    const raw = t.split(/\s*[›>]\s*/).map((s) => s.trim());
+    // An elided segment in the middle ("host › … › tail") means that the
+    // visible segments are the tail of the path, not its beginning: they cannot
+    // be used as a prefix.
+    const elidedAt = raw.findIndex((s, i) => i > 0 && (s === '...' || s === '…') && i < raw.length - 1);
+    const parts = raw.filter((s) => s && s !== '...' && s !== '…');
     if (!parts[0]) return '';
     if (/^https?:\/\//i.test(parts[0]) && parts.length === 1) {
       const direct = decodeHref(parts[0]) || clean(parts[0]);
@@ -446,7 +500,12 @@ function pagePack() {
     }
     const host = parts[0].replace(/^https?:\/\//i, '').split('/')[0];
     if (!hostLooksReal(host)) return '';
-    const path = truncated ? [] : parts.slice(1).map((p) => p.replace(/^\/+/, '')).filter(Boolean);
+    let pathParts = parts.slice(1).map((p) => p.replace(/^\/+/, '')).filter(Boolean);
+    if (elidedAt >= 0) pathParts = [];
+    // The display URL is cut on the last segment only, so the segments before it
+    // are still exact and worth keeping.
+    if (truncated && pathParts.length) pathParts = pathParts.slice(0, -1);
+    const path = pathParts;
     try {
       const u = new URL(`https://${host}`);
       return clean(`${u.origin}${path.length ? `/${path.join('/')}` : '/'}`);
@@ -573,15 +632,28 @@ function pagePack() {
     const dataHref = a
       ? a.getAttribute('data-href') || a.getAttribute('data-url') || a.getAttribute('data-lpage') || ''
       : '';
-    const displayedLink = citeEl ? (citeEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+    const displayedRaw = citeEl ? (citeEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+    // Google sometimes reuses the cite slot for the date ("1 year ago"). That
+    // is not a display URL, and treating it as one produces junk results.
+    const dateLike =
+      /^\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago$/i.test(displayedRaw) ||
+      /^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}$/i.test(displayedRaw);
+    const displayedLink = dateLike ? '' : displayedRaw;
+    const fallback = displayedLink ? citeToUrl(displayedLink) : '';
     let url = pickUrl([href, ping, dataHref]);
-    if (!url && displayedLink) url = citeToUrl(displayedLink);
+    // An encrypted "/goto?url=..." link cannot be decoded from the markup, but
+    // it resolves to the real destination through a plain 302. Keep it so the
+    // caller can resolve it instead of falling back to a truncated display URL.
+    const redirect = url ? '' : googleRedirectHref(href);
+    if (!url && redirect) url = redirect;
+    if (!url && fallback) url = fallback;
     url = expandIndexOf(url, title) || url;
     if (!url || seen.has(url)) continue;
     seen.add(url);
     const item = { title, url, snippet: snippetOf(card, h) };
     if (displayedLink) item.displayedLink = displayedLink;
-    const dt = dateOf(card) || dateOf(wrap);
+    if (redirect && fallback) item.fallbackUrl = fallback;
+    const dt = dateOf(card) || dateOf(wrap) || (dateLike ? displayedRaw : '');
     if (dt) item.date = dt;
     const sl = sitelinksOf(card);
     if (sl.length) item.sitelinks = sl;
@@ -683,13 +755,209 @@ function formatTbsDate(raw) {
 function buildTbs({ tbs, before, after } = {}) {
   const given = String(tbs || '').trim();
   if (given) return given.slice(0, 120);
-  const a = formatTbsDate(after);
   const b = formatTbsDate(before);
+  const a = formatTbsDate(after);
   if (!a && !b) return '';
   const parts = ['cdr:1'];
-  if (a) parts.push(`cd_min:${a}`);
-  if (b) parts.push(`cd_max:${b}`);
+  if (b) parts.push(`cd_min:${b}`);
+  if (a) parts.push(`cd_max:${a}`);
   return parts.join(',');
+}
+
+// ---------------------------------------------------------------------------
+// Plaintext URLs in the SERP payload
+// ---------------------------------------------------------------------------
+//
+// Modern Google hides the destination of every result behind an encrypted
+// "/goto?url=..." link, and the display URL is often cut down to the host.
+// The page payload still carries a few of the destinations in clear text
+// (AI answers, image results, knowledge panels), each next to its title.
+// Those links are exact, so they are harvested and used to replace a lossy
+// display URL whenever the title matches.
+
+const PLAIN_URL_RE = /"(https?:\/\/[^"\s]{4,400})",(?:"([^"]{0,300}?)"|null)/g;
+const NOT_TARGET_HOST =
+  /(^|\.)(google|googleusercontent|googleadservices|gstatic|googleapis|schema|w3|youtube|ytimg|ggpht|blogger|blogspot|goo)\./i;
+
+function titleTokens(title) {
+  return String(title || '')
+    .toLowerCase()
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length > 2);
+}
+
+function stopTokens(tokens) {
+  const stop = new Set([
+    'the', 'and', 'for', 'with', 'that', 'this', 'from', 'how', 'why', 'what', 'when',
+    'are', 'was', 'were', 'you', 'your', 'its', 'has', 'have', 'not', 'but', 'all',
+    'can', 'will', 'does', 'into', 'out', 'about', 'more', 'most', 'some', 'any',
+    'here', 'they', 'them', 'their', 'there', 'then', 'than', 'also', 'just', 'like',
+    'part', 'using', 'use', 'used', 'make', 'made', 'get', 'got', 'new', 'one',
+  ]);
+  return tokens.filter((t) => !stop.has(t));
+}
+
+// Collects the clear-text destinations of a SERP payload.
+function harvestPlainUrls(html) {
+  const out = [];
+  const seen = new Set();
+  const text = decodeEntities(String(html || ''));
+  if (!text) return out;
+  PLAIN_URL_RE.lastIndex = 0;
+  let m;
+  while ((m = PLAIN_URL_RE.exec(text)) !== null) {
+    const url = decodeEntities(m[1]);
+    if (!url || seen.has(url)) continue;
+    let host = '';
+    let pathname = '';
+    try {
+      const u = new URL(url);
+      host = u.hostname.toLowerCase();
+      pathname = u.pathname || '/';
+    } catch {
+      continue;
+    }
+    if (!host || NOT_TARGET_HOST.test(host)) continue;
+    if (!/\.[a-z]{2,}$/i.test(host)) continue;
+    seen.add(url);
+    const rawTitle = m[2] ? decodeEntities(stripTags(m[2])) : '';
+    out.push({
+      url,
+      host,
+      pathname,
+      title: rawTitle,
+      tokens: titleTokens(rawTitle),
+      slugTokens: titleTokens(pathname.replace(/[-_/.]+/g, ' ')),
+    });
+  }
+  return out;
+}
+
+function titleSimilarity(aTokens, bTokens) {
+  if (!aTokens.length || !bTokens.length) return 0;
+  const b = new Set(bTokens);
+  let hit = 0;
+  for (const t of new Set(aTokens)) if (b.has(t)) hit += 1;
+  return hit / aTokens.length;
+}
+
+function tokenHits(aTokens, bTokens) {
+  const b = new Set(bTokens);
+  let hit = 0;
+  for (const t of new Set(aTokens)) if (b.has(t)) hit += 1;
+  return hit;
+}
+
+function pathSegments(pathname) {
+  return String(pathname || '')
+    .split('/')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+    .map((s) => s.replace(/\.(html?|php|aspx?|md)$/i, ''));
+}
+
+// Picks the harvested URL that belongs to a result. The match has to be
+// unambiguous: a wrong destination is worse than a truncated one.
+function matchPlainUrl(result, harvested, used) {
+  const list = Array.isArray(harvested) ? harvested : [];
+  if (!list.length || !result) return '';
+  const title = String(result.title || '').trim();
+  if (!title) return '';
+  const tokens = titleTokens(title);
+  if (!tokens.length) return '';
+  const keyTokens = stopTokens(tokens);
+  const cite = (() => {
+    try {
+      const u = new URL(String(result.fallbackUrl || result.url || ''));
+      return { host: u.hostname.toLowerCase(), segs: pathSegments(u.pathname) };
+    } catch {
+      return { host: '', segs: [] };
+    }
+  })();
+
+  const scored = [];
+  for (const h of list) {
+    if (used && used.has(h.url)) continue;
+    if (cite.host && h.host !== cite.host) continue;
+    const hSegs = pathSegments(h.pathname || '');
+    let score = 0;
+    if (h.title) {
+      const ht = titleTokens(h.title);
+      const same = ht.join(' ') === tokens.join(' ');
+      const contains = ht.join(' ').includes(tokens.join(' ')) || tokens.join(' ').includes(ht.join(' '));
+      if (same) score = 1;
+      else if (contains) score = 0.9;
+      else {
+        const hits = tokenHits(keyTokens.length ? keyTokens : tokens, ht);
+        score = hits >= 3 ? titleSimilarity(keyTokens.length ? keyTokens : tokens, ht) : 0;
+      }
+    } else {
+      // No title next to the URL: the path of the URL carries the words of the
+      // title often enough to be usable, but only for a very strong match.
+      const hits = tokenHits(keyTokens.length ? keyTokens : tokens, h.slugTokens);
+      score = hits >= 4 ? titleSimilarity(keyTokens.length ? keyTokens : tokens, h.slugTokens) : 0;
+      if (score < 0.9) score = 0;
+    }
+    // The display path of the result is part of the harvested path: the
+    // harvested link is the complete version of the same address.
+    if (!score && cite.segs.length && hSegs.length) {
+      const n = Math.min(cite.segs.length, hSegs.length);
+      const tail = cite.segs.slice(-n).join('/');
+      const head = hSegs.slice(0, n).join('/');
+      if (n >= 3 && tail === head) score = 0.8;
+      else if (tail && hSegs.join('/').endsWith(tail)) score = 0.95;
+    }
+    if (!score) continue;
+    // Without a known host the title is the only anchor, so it has to be a
+    // strong one.
+    if (!cite.host && score < 0.8) continue;
+    scored.push({ url: h.url, score });
+  }
+  if (!scored.length) return '';
+  scored.sort((a, b) => b.score - a.score);
+  // The winner has to be clearly better than the runner up, otherwise the
+  // destination stays unknown instead of being guessed.
+  if (scored.length > 1 && scored[0].score - scored[1].score < 0.1) return '';
+  if (scored[0].score < 0.6) return '';
+  return scored[0].url;
+}
+
+// Replaces lossy display URLs with the clear-text destination when the page
+// payload carries one for that result.
+function applyPlainUrls(results, harvested) {
+  const list = Array.isArray(results) ? results : [];
+  if (!list.length || !Array.isArray(harvested) || !harvested.length) return list;
+  const used = new Set();
+  return list.map((r) => {
+    if (!r) return r;
+    const current = String(r.url || '');
+    const lossy = !/^https?:\/\//i.test(current) || current === r.fallbackUrl;
+    if (!lossy) return r;
+    const hit = matchPlainUrl(r, harvested, used);
+    if (!hit) return r;
+    used.add(hit);
+    return { ...r, url: hit, plainUrl: true };
+  });
+}
+
+// Reads the page payload once and fills the lossy URLs of the results.
+async function enrichPlainUrls(page, results) {
+  const list = Array.isArray(results) ? results : [];
+  if (!list.length || !page) return list;
+  const lossy = list.some(
+    (r) => r && (!/^https?:\/\//i.test(String(r.url || '')) || r.url === r.fallbackUrl)
+  );
+  if (!lossy) return list;
+  let html = '';
+  try {
+    html = await page.content();
+  } catch {
+    html = '';
+  }
+  if (!html) return list;
+  return applyPlainUrls(list, harvestPlainUrls(html));
 }
 
 module.exports = {
@@ -697,6 +965,7 @@ module.exports = {
   unwrapGoogleHref,
   decodeGoogleHref,
   citeToUrl,
+  googleRedirectHref,
   extractFromHtml,
   parseExtras,
   extrasComment,
@@ -704,4 +973,8 @@ module.exports = {
   pagePack,
   buildTbs,
   formatTbsDate,
+  harvestPlainUrls,
+  applyPlainUrls,
+  enrichPlainUrls,
+  titleTokens,
 };

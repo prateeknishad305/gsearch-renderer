@@ -21,12 +21,18 @@
 const http = require('http');
 const tls = require('tls');
 const zlib = require('zlib');
+const os = require('os');
 const { URL } = require('url');
 
 const g = require('./google');
 const exitState = require('./exitState');
 const { buildTbs } = require('./googleExtract');
-const { parseDork, isHostSiteTarget, stripOperator } = require('./dork');
+const {
+  parseDork,
+  isHostSiteTarget,
+  stripOperator,
+  stripDeadGoogleOperators,
+} = require('./dork');
 
 const CHROME_MAJOR = '155';
 const UA =
@@ -49,6 +55,14 @@ function boolEnv(name, dflt) {
   const raw = process.env[name];
   if (raw == null || raw === '') return dflt;
   return raw !== '0' && String(raw).toLowerCase() !== 'false';
+}
+
+function cpuCount() {
+  try {
+    return Math.max(1, os.cpus().length);
+  } catch {
+    return 2;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -74,21 +88,25 @@ function buildLiteUrl({ q, num = 10, start = 0, hl, gl, tbs, before, after, prox
   // On automated traffic Google drops site:/filetype: from q but still honours
   // its advanced-search parameters, so send the operator as a parameter and
   // strip it from q instead of leaving the two to contradict each other.
+  // Only a single target can be expressed as a parameter; with two or more
+  // site targets Google ORs them itself, so the operators stay in the query.
   const dork = parseDork(query);
   const targets = dork.site_targets.filter(isHostSiteTarget);
   if (targets.length === 1) {
-    query = stripOperator(query, 'site');
+    query = stripOperator(query, 'site', targets[0]);
     p.set('as_sitesearch', targets[0]);
   }
-  const filetypes = []
-    .concat(dork.operators.filetype || [])
-    .concat(dork.operators.ext || [])
-    .concat(dork.operators.mime || [])
-    .filter(Boolean);
+  // as_filetype is honoured by Google and is echoed back into the query box,
+  // so the file type survives even when the operator is stripped from q.
+  const filetypes = (dork.operators.filetype || []).filter(Boolean);
   if (filetypes.length === 1) {
-    query = stripOperator(query, 'filetype');
+    query = stripOperator(query, 'filetype', filetypes[0]);
     p.set('as_filetype', String(filetypes[0]).replace(/^\./, '').toLowerCase());
   }
+  // Every other operator (intitle:, inurl:, allintext:, intext:, inanchor:,
+  // -site:, ...) stays in the query: Google honours those in q and no
+  // parameter exists for them.
+  query = stripDeadGoogleOperators(query);
   p.set('q', query);
   const tbsVal = buildTbs({ tbs, before, after });
   if (tbsVal) p.set('tbs', tbsVal);
@@ -172,31 +190,48 @@ function blockedError(message) {
 // Transports
 // ---------------------------------------------------------------------------
 
+// Google answers with "Content-Encoding: br" and "Transfer-Encoding: chunked"
+// on the same response. The chunk framing has to be removed on raw bytes and
+// the compression has to be undone afterwards: doing either step on a decoded
+// string corrupts the payload and the page comes back as binary noise.
 function decodeBody(buf, encoding) {
-  const enc = String(encoding || '').toLowerCase();
-  try {
-    if (enc.includes('br')) return zlib.brotliDecompressSync(buf).toString('utf8');
-    if (enc.includes('gzip')) return zlib.gunzipSync(buf).toString('utf8');
-    if (enc.includes('deflate')) return zlib.inflateSync(buf).toString('utf8');
-  } catch {
-    /* keep raw */
+  const src = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf || ''), 'latin1');
+  const encodings = String(encoding || '')
+    .toLowerCase()
+    .split(',')
+    .map((e) => e.trim())
+    .filter(Boolean);
+  let out = src;
+  // Content-Encoding lists the encodings in the order they were applied, so
+  // they have to be undone in reverse.
+  for (const enc of encodings.reverse()) {
+    try {
+      if (enc === 'br') out = zlib.brotliDecompressSync(out);
+      else if (enc === 'gzip' || enc === 'x-gzip') out = zlib.gunzipSync(out);
+      else if (enc === 'deflate') out = zlib.inflateSync(out);
+      else if (enc === 'zstd') out = zlib.zstdDecompressSync ? zlib.zstdDecompressSync(out) : out;
+    } catch {
+      return out.toString('utf8');
+    }
   }
-  return Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf || '');
+  return out.toString('utf8');
 }
 
 function decodeChunked(body) {
-  let rest = body;
-  let out = '';
-  while (rest.length) {
-    const nl = rest.indexOf('\r\n');
+  const src = Buffer.isBuffer(body) ? body : Buffer.from(String(body || ''), 'latin1');
+  const chunks = [];
+  let off = 0;
+  while (off < src.length) {
+    const nl = src.indexOf('\r\n', off);
     if (nl < 0) break;
-    const size = parseInt(rest.slice(0, nl), 16);
+    const line = src.slice(off, nl).toString('latin1').split(';')[0].trim();
+    const size = parseInt(line, 16);
     if (!Number.isFinite(size) || size <= 0) break;
-    out += rest.slice(nl + 2, nl + 2 + size);
-    rest = rest.slice(nl + 2 + size);
-    if (rest.startsWith('\r\n')) rest = rest.slice(2);
+    const start = nl + 2;
+    chunks.push(src.slice(start, start + size));
+    off = start + size + 2;
   }
-  return out || body;
+  return chunks.length ? Buffer.concat(chunks) : src;
 }
 
 function proxyAuth(proxy) {
@@ -314,7 +349,7 @@ function fetchViaTunnel(url, proxyUrl, headers, timeoutMs) {
             const location = ((header.match(/^location:\s*(.+)$/im) || [])[1] || '').trim();
             const enc = ((header.match(/^content-encoding:\s*(.+)$/im) || [])[1] || '').trim();
             if (/^transfer-encoding:\s*chunked/im.test(header) && Buffer.isBuffer(body)) {
-              body = Buffer.from(decodeChunked(body.toString('utf8')), 'utf8');
+              body = decodeChunked(body);
             }
             finish(null, { status, html: decodeBody(body, enc), finalUrl: location || url });
           });
@@ -478,42 +513,107 @@ function firstGood(tasks) {
 }
 
 // ---------------------------------------------------------------------------
-// Chromium fallback
+// Browser fallback
 // ---------------------------------------------------------------------------
 
-async function fetchViaChrome(url, proxies, timeoutMs) {
+// Picks the browser used to render Google. Datacenter exits are Google's
+// favourite target for the "unusual traffic" interstitial, and a patched
+// Firefox (Camoufox) survives it far more often than plain Chromium, so the
+// auto mode prefers Camoufox whenever its binary is installed.
+//
+// Order: an explicit browser requested by the caller wins, then
+// LITE_GOOGLE_BROWSER, then the auto choice.
+function pickRenderBrowser(requested) {
+  const wanted = String(requested || '').trim().toLowerCase();
+  if (wanted && wanted !== 'auto' && wanted !== 'default') {
+    return require('./browserFlavor').normalizeFlavor(wanted);
+  }
+  const configured = String(process.env.LITE_GOOGLE_BROWSER || '').trim().toLowerCase();
+  if (configured && configured !== 'auto' && configured !== 'default') {
+    return require('./browserFlavor').normalizeFlavor(configured);
+  }
+  try {
+    const { getCamoufoxPath } = require('./browser');
+    if (getCamoufoxPath()) return 'camoufox';
+  } catch {
+    /* fall back to chromium */
+  }
+  return 'chromium';
+}
+
+// Renders Google in a real browser. Datacenter exits get blocked quickly, so
+// the exits are tried in chunks: the first chunk runs in parallel, and when it
+// fails the next chunk gets its turn instead of failing the whole request.
+async function fetchViaChrome(url, proxies, timeoutMs, options = {}) {
   const chromeFetch = require('./chromeFetch');
   if (!chromeFetch.fetchOn()) {
     const e = new Error('chrome fetch off');
     e.code = 'SKIP';
     throw e;
   }
-  const timeout = Math.max(8000, timeoutMs || intEnv('CHROME_FETCH_MS', 12000));
+  const timeout = Math.max(12000, timeoutMs || 0, intEnv('CHROME_FETCH_MS', 12000));
+  const deadlineLeft = options.deadlineAt ? options.deadlineAt - Date.now() : Infinity;
+  const renderTimeout = Number.isFinite(deadlineLeft) ? Math.max(8000, Math.min(timeout, deadlineLeft)) : timeout;
   const list = (proxies || []).filter(Boolean).filter((p) => exitState.canUse(p));
-  const workers = Math.max(1, Math.min(6, intEnv('CHROME_FETCH_WORKERS', 3)));
+  const workers = Math.max(1, Math.min(6, intEnv('CHROME_FETCH_WORKERS', Math.max(1, Math.min(3, cpuCount())))));
+  const maxChunks = Math.max(1, intEnv('LITE_CHROME_CHUNKS', 3));
+  const flavor = pickRenderBrowser(options.browser);
   // Without a usable exit, render on the host IP: on a residential or clean
   // machine that is the only way to get a SERP at all.
-  const tries = list.length ? list.slice(0, workers) : [null];
+  const ordered = exitState.sortByReliability(list);
+  const chunks = [];
+  for (let i = 0; i < ordered.length && chunks.length < maxChunks; i += workers) {
+    chunks.push(ordered.slice(i, i + workers));
+  }
+  if (!chunks.length) chunks.push([null]);
   const render = async (proxy) => {
-    const r = await chromeFetch.fetchHtml(url, { proxy, timeoutMs: timeout, engine: 'google' });
+    const r = await chromeFetch.fetchHtml(url, {
+      proxy,
+      timeoutMs: renderTimeout,
+      engine: 'google',
+      browser: flavor,
+      deadlineAt: options.deadlineAt,
+    });
     const html = r && r.html;
     if (!html || isGoogleBlocked(html, r.finalUrl)) {
-      throw blockedError('chromium returned an interstitial');
+      throw blockedError('browser returned an interstitial');
+    }
+    if (!looksLikeSerp(html)) {
+      throw blockedError('browser returned no organic results');
     }
     if (r.extras && !/<!--gsearch-extras:/.test(html)) {
       const { extrasComment } = require('./googleExtract');
-      return { html: html + extrasComment(r.extras), extras: r.extras || null, transport: 'chrome', proxy };
+      return {
+        html: html + extrasComment(r.extras),
+        extras: r.extras || null,
+        transport: 'chrome',
+        proxy,
+        browser: flavor,
+      };
     }
-    return { html, extras: (r && r.extras) || null, transport: 'chrome', proxy };
+    return {
+      html,
+      extras: (r && r.extras) || null,
+      transport: 'chrome',
+      proxy,
+      browser: flavor,
+    };
   };
   // Rendering on several exits at once keeps the latency at the speed of the
   // first usable exit instead of the sum of all the broken ones.
   const { firstOk } = require('./proxyRace');
-  try {
-    return await firstOk(tries.map((proxy) => () => render(proxy)));
-  } catch (err) {
-    throw err;
+  let lastErr = null;
+  for (const chunk of chunks) {
+    try {
+      return await firstOk(chunk.map((proxy) => () => render(proxy)));
+    } catch (err) {
+      lastErr = err;
+      for (const p of chunk) {
+        if (p) exitState.note(p, 'gated');
+      }
+    }
   }
+  throw lastErr || new Error('google render failed');
 }
 
 // Datacenter exits no longer receive Google's basic HTML over plain HTTP: they
@@ -555,8 +655,14 @@ async function fetchGoogleLite({
   timeoutMs = intEnv('LITE_GOOGLE_TIMEOUT_MS', 3500),
   allowDirect = true,
   allowChrome = true,
+  proxyless = false,
   prefer = null,
+  browser = null,
+  deadlineAt = 0,
 } = {}) {
+  // Proxyless means the host IP and nothing else, even if the caller passed a
+  // list. This keeps the browser fallback from silently re-using an exit.
+  if (proxyless) proxies = [];
   const headers = liteHeaders(geo);
   const errors = [];
 
@@ -568,10 +674,17 @@ async function fetchGoogleLite({
     return { html: r.html, transport: 'direct', proxy: null };
   };
   const exitsAttempt = () => raceExits(url, headers, proxies, timeoutMs);
-  const chromeAttempt = () => fetchViaChrome(url, proxies, timeoutMs);
+  const chromeAttempt = () => fetchViaChrome(url, proxies, timeoutMs, { browser, deadlineAt });
 
   let attempts;
-  if (prefer === 'chrome') {
+  if (proxyless) {
+    // No proxy at all: try Google's lightweight HTML on the host IP first and
+    // let the browser render from the same IP if that is refused.
+    // LITE_GOOGLE_HTTP=0 skips the cheap attempt (useful on datacenter IPs
+    // where Google always answers with the JS shell).
+    const httpAllowed = String(process.env.LITE_GOOGLE_HTTP || '') !== '0';
+    attempts = allowDirect && httpAllowed ? [directAttempt] : [chromeAttempt];
+  } else if (prefer === 'chrome') {
     attempts = [chromeAttempt];
   } else if (prefer === 'proxy') {
     attempts = [exitsAttempt].concat(allowDirect ? [directAttempt] : []);
@@ -616,11 +729,15 @@ module.exports = {
   liteHeaders,
   isGoogleBlocked,
   looksLikeSerp,
+  httpIsUseful,
   fetchGoogleLite,
   fetchViaTunnel,
   fetchViaPlainProxy,
   raceExits,
   fetchViaChrome,
+  pickRenderBrowser,
+  decodeBody,
+  decodeChunked,
   exitState,
   UA,
   CH_UA,

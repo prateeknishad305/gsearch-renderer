@@ -5,6 +5,17 @@
 // be fully self-contained (no references to module scope).
 
 const { pagePack } = require('./googleExtract');
+const { resolveRedirects } = require('./gotoResolve');
+
+function intEnv(name, dflt) {
+  const v = parseInt(process.env[name], 10);
+  return Number.isFinite(v) && v >= 0 ? v : dflt;
+}
+
+// A relative Google redirect ("/goto?url=...", "/url?q=...").
+function isGoogleRel(url) {
+  return /^\/(?:goto|url)\?/i.test(String(url || ''));
+}
 
 function parseBing() {
   function decodeHref(href) {
@@ -1016,39 +1027,44 @@ function detectBlock(engine) {
 }
 
 // Follows Google "/goto?url=..." redirect links server-side to recover the real
-// destination URL. /goto is a plain 302 chain, so no JS is required — but the
-// browser context's own cookies/UA are used so the redirect behaves like the
-// page's real click. Items whose URL is already absolute are left untouched.
-async function resolveGoogleRedirects(context, results, limit = 20) {
-  const pending = (Array.isArray(results) ? results : [])
-    .filter((r) => r && /^\/(?:goto|url)\?/.test(r.url || ''))
-    .slice(0, limit);
-  if (pending.length === 0) return results;
-
-  const resolved = new Map();
-  await Promise.all(
-    pending.map(async (r, i) => {
-      const href = r.url;
-      try {
-        const resp = await context.request.get(`https://www.google.com${href}`, {
-          maxRedirects: 5,
-          timeout: 4000,
-        });
-        const finalUrl = resp.url();
-        if (/^https?:\/\//i.test(finalUrl)) resolved.set(href, finalUrl);
-      } catch {
-        // Fall through; item dropped by caller when no URL was resolved.
-      }
-    })
-  );
-
-  return results
-    .map((r) => {
-      if (!r || !/^\/(?:goto|url)\?/.test(r.url || '')) return r;
-      const real = resolved.get(r.url);
-      return real ? { ...r, url: real } : null;
-    })
-    .filter(Boolean);
+// destination URL. Modern Google encrypts the destination, so the only way to
+// get the exact URL (path included) is to follow the redirect: it is a plain
+// 302 whose Location header holds the destination.
+//
+// The round based resolver lives in gotoResolve.js, the transport is what
+// differs: the browser context asks with the cookies of the render, the plain
+// transport asks over HTTPS through the same exit without a browser slot.
+async function resolveGoogleRedirects(context, results, limit = 20, options = {}) {
+  if (!context || !context.request) return Array.isArray(results) ? results : [];
+  return resolveRedirects(results, {
+    ...options,
+    limit,
+    fetchLink: async (href, timeoutMs) => {
+      const resp = await context.request.get(`https://www.google.com${href}`, {
+        maxRedirects: 0,
+        timeout: timeoutMs,
+      });
+      const headers = resp.headers ? resp.headers() : {};
+      const body = await resp.text().catch(() => '');
+      return { status: resp.status ? resp.status() : 0, headers, body };
+    },
+  });
 }
 
-module.exports = { ENGINES, names, detectBlock, resolveGoogleRedirects };
+// The same resolver over a plain HTTPS request through the given exit. It does
+// not need a browser, which is what keeps the background work cheap and leaves
+// the browser pool for the renders.
+async function resolveGoogleRedirectsPlain(proxy, results, limit = 20, options = {}) {
+  if (!proxy) return Array.isArray(results) ? results : [];
+  const { getViaProxy } = require('./proxyHttp');
+  return resolveRedirects(results, {
+    ...options,
+    limit,
+    fetchLink: async (href, timeoutMs) => {
+      const res = await getViaProxy(proxy, `https://www.google.com${href}`, { timeoutMs });
+      return { status: res.status, headers: res.headers, body: res.body };
+    },
+  });
+}
+
+module.exports = { ENGINES, names, detectBlock, resolveGoogleRedirects, resolveGoogleRedirectsPlain };

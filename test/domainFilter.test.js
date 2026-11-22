@@ -63,6 +63,26 @@ test('explicit site target is never filtered out', () => {
   ]);
 });
 
+test('site:reddit.com allowDomains overrides the social filter', () => {
+  const reddit = r('https://www.reddit.com/r/api');
+  assert.deepEqual(
+    applyDomainFilters([reddit], { social: true, allowDomains: ['reddit.com'] }).map((x) => x.url),
+    [reddit.url]
+  );
+  assert.deepEqual(applyDomainFilters([reddit], { social: true }).map((x) => x.url), []);
+});
+
+test('explicit site target wins for tracker-wrapped results', () => {
+  const wrapped = r(
+    'https://www.google.com/url?q=https%3A%2F%2Fwww.reddit.com%2Fr%2Fapi&sa=U'
+  );
+  const out = applyDomainFilters([wrapped, r('https://openai.com')], {
+    social: true,
+    allowDomains: ['reddit.com'],
+  });
+  assert.deepEqual(out.map((x) => x.url), [wrapped.url, 'https://openai.com']);
+});
+
 test('TLD allowDomains matches real .com hosts, not via ..tld', () => {
   const out = applyDomainFilters(list, { social: true, dev: true, allowDomains: ['.com'] });
   assert.deepEqual(out.map((x) => x.url), [

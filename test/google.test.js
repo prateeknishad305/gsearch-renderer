@@ -29,6 +29,20 @@ test('as_sitesearch is omitted for TLD site:.com', () => {
   assert.equal(new URL(u).searchParams.get('as_sitesearch'), null);
 });
 
+test('the modern URL keeps the site: operator in the query text', () => {
+  const u = g.buildSearchUrl({ q: 'site:example.com login', num: 10, start: 0, hl: 'en', gl: 'us' });
+  const p = new URL(u).searchParams;
+  assert.equal(p.get('q'), 'site:example.com login');
+  assert.equal(p.get('as_sitesearch'), 'example.com');
+});
+
+test('the modern URL keeps the filetype: operator in the query text', () => {
+  const u = g.buildSearchUrl({ q: 'filetype:pdf report', num: 10, start: 0, hl: 'en', gl: 'us' });
+  const p = new URL(u).searchParams;
+  assert.equal(p.get('q'), 'filetype:pdf report');
+  assert.equal(p.get('as_filetype'), 'pdf');
+});
+
 test('google URL is classic search and omits num=10', () => {
   const u = ENGINES.google.url({ q: 'hello world', num: 100, start: 10, hl: 'en', gl: 'us' });
   const p = new URL(u).searchParams;

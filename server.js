@@ -192,7 +192,9 @@ const server = http.createServer((req, res) => {
 });
 
 server.keepAliveTimeout = 75000;
-server.headersTimeout = 80000;
+// The Google engines need a browser render plus the resolution of the
+// encrypted links, which can take more than a minute.
+server.headersTimeout = 120000;
 server.requestTimeout = 0;
 server.timeout = 0;
 server.maxConnections = Math.max(32, parseInt(process.env.HTTP_MAX_CONNECTIONS || '64', 10) || 64);

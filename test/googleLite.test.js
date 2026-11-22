@@ -284,3 +284,60 @@ test('an authenticated socks5 entry keeps its scheme until the chromium boundary
   assert.equal(pool.chromiumProxyOk(list[0]), false, 'chromium cannot use socks5 with credentials');
   assert.match(pool.toChromiumProxy(list[0]), /^http:\/\//, 'the downgrade happens at the chromium boundary');
 });
+
+test('dork operators survive the lite url without being mangled', () => {
+  const neg = new URL(googleLite.buildLiteUrl({ q: '-site:reddit.com best google api' }).url);
+  assert.equal(neg.searchParams.get('as_sitesearch'), null, 'a negated site is not a target');
+  assert.equal(neg.searchParams.get('q'), '-site:reddit.com best google api');
+
+  const both = new URL(googleLite.buildLiteUrl({ q: 'site:github.com -site:reddit.com rust' }).url);
+  assert.equal(both.searchParams.get('as_sitesearch'), 'github.com');
+  assert.equal(
+    both.searchParams.get('q'),
+    '-site:reddit.com rust',
+    'the excluded host must stay in the query as a constraint'
+  );
+
+  const two = new URL(googleLite.buildLiteUrl({ q: 'site:a.com site:b.com test' }).url);
+  assert.equal(two.searchParams.get('as_sitesearch'), null, 'only one target fits the parameter');
+  assert.equal(two.searchParams.get('q'), 'site:a.com site:b.com test');
+
+  const file = new URL(googleLite.buildLiteUrl({ q: 'filetype:pdf rust language' }).url);
+  assert.equal(file.searchParams.get('as_filetype'), 'pdf');
+  assert.equal(file.searchParams.get('q'), 'rust language');
+
+  const kept = new URL(googleLite.buildLiteUrl({ q: 'intitle:"rust book" inurl:login' }).url);
+  assert.equal(kept.searchParams.get('q'), 'intitle:"rust book" inurl:login');
+
+  const dead = new URL(googleLite.buildLiteUrl({ q: 'cache:example.com' }).url);
+  assert.equal(dead.searchParams.get('q'), '', 'the retired cache: operator is dropped');
+});
+
+test('a chunked and compressed body is decoded byte accurately', () => {
+  const zlib = require('zlib');
+  const payload = Buffer.from(SERP_HTML, 'utf8');
+  const compressed = zlib.brotliCompressSync(payload);
+  const chunked = Buffer.concat([
+    Buffer.from(`${compressed.length.toString(16)}\r\n`, 'ascii'),
+    compressed,
+    Buffer.from('\r\n0\r\n\r\n', 'ascii'),
+  ]);
+  const decoded = googleLite.decodeChunked(chunked);
+  assert.deepEqual(decoded, compressed, 'the chunk framing must be removed on raw bytes');
+  assert.match(googleLite.decodeBody(decoded, 'br'), /Result title 0 for a query/);
+});
+
+test('the render browser can be chosen and defaults to camoufox when it is installed', () => {
+  const previous = process.env.LITE_GOOGLE_BROWSER;
+  delete process.env.LITE_GOOGLE_BROWSER;
+  try {
+    assert.equal(googleLite.pickRenderBrowser('chromium'), 'chromium', 'an explicit request wins');
+    const auto = googleLite.pickRenderBrowser('');
+    assert.ok(['camoufox', 'chromium'].includes(auto));
+    process.env.LITE_GOOGLE_BROWSER = 'chromium';
+    assert.equal(googleLite.pickRenderBrowser(''), 'chromium', 'the environment overrides the auto choice');
+  } finally {
+    if (previous === undefined) delete process.env.LITE_GOOGLE_BROWSER;
+    else process.env.LITE_GOOGLE_BROWSER = previous;
+  }
+});
