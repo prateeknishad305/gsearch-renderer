@@ -719,6 +719,52 @@ wasting time and stops losing results:
 - **Ranking** — results carry an explicit `rank`, `displayedLink` and `date`,
   the same shape the Custom Search JSON API returns.
 
+### Optimized for the environment it runs in
+
+Every sandbox is different. One has a clean IP that Google answers, the next
+only has a residential proxy pool, the next only has a browser, the next can
+reach bing and nothing else, and the last can reach nothing at all. The
+renderer used to assume one fixed shape and paid the full timeout for every
+engine that does not work in the place it runs.
+
+The renderer now **measures its environment once** and uses the measurement:
+
+| Measured | What the renderer does with it |
+|----------|-------------------------------|
+| which engines answer, and how fast | the fallback chain is ordered by what answers here, fastest first |
+| how long an engine needs | an engine that answers in 150 ms gets a small slice of the request budget, one that needs seconds gets a bigger one |
+| whether the plain-HTTP Google surface answers | the Google path does not spend a race on a surface that is known to answer with an interstitial |
+| whether a browser is available | the render gets the time it needs to start, or is skipped when there is none |
+| whether any proxy exit is usable | a Google dork that cannot be satisfied by the pool says so instead of failing mysteriously |
+| whether *anything* answers | a request that cannot be served fails in milliseconds with a reason, instead of walking the whole chain into a timeout |
+
+The measurement is advisory: it orders and sizes the work, it never refuses a
+request on its own (`CAPABILITY_FASTFAIL=0` switches the fast failure off).
+
+It is visible at runtime:
+
+```bash
+curl localhost:3000/api/health | jq .environment
+```
+
+```json
+{
+  "measured": true,
+  "google": { "mode": "gated", "ms": 221, "reason": "interstitial" },
+  "google_mode": "no",
+  "working": ["bing", "duckduckgo"],
+  "broken": ["mojeek", "brave", "startpage", "ecosia", "qwant", "yahoo"],
+  "pool": { "total": 15, "residential": 0, "datacenter": 15, "usable": 0 },
+  "nothing_works": false
+}
+```
+
+and at startup:
+
+```
+[gsearch-renderer] environment google=gated engines=bing exits=15 (res 0, dc 15)
+```
+
 ### Dorks in the `google_lite` path (`site:`, `filetype:`, `inurl:`)
 
 `site:` and friends are supported end to end on `google_lite`. A dork is not

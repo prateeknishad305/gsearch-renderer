@@ -31,6 +31,7 @@ const { URL } = require('url');
 })();
 
 const { closeAll, warmup } = require('./api/lib/browserPool');
+const capability = require('./api/lib/capability');
 const { detectPlatform } = require('./api/lib/chromium');
 const { startProxyFetcher, stopProxyFetcher } = require('./api/lib/proxyFetch');
 
@@ -235,7 +236,21 @@ function listen() {
   server.listen({ port: PORT, host: HOST, backlog: 511 }, () => {
     console.log(`[gsearch-renderer] listening on http://${HOST}:${PORT} (${detectPlatform()})`);
     warmup()
-      .then((ok) => console.log(`[gsearch-renderer] chromium warmup ${ok ? 'ready' : 'failed'}`))
+      .then((ok) => {
+        console.log(`[gsearch-renderer] chromium warmup ${ok ? 'ready' : 'failed'}`);
+        // Measure what this environment can do, so the request path can order
+        // the chain and size the budget for the sandbox it runs in.
+        capability.noteChromium(ok);
+        capability.refreshInBackground().then((profile) => {
+          if (!profile) return;
+          const working = capability.workingEngines();
+          console.log(
+            `[gsearch-renderer] environment google=${profile.google.mode} ` +
+              `engines=${working.length ? working.join(',') : 'none'} ` +
+              `exits=${profile.pool.total} (res ${profile.pool.residential}, dc ${profile.pool.datacenter})`,
+          );
+        });
+      })
       .catch((err) => console.error('[gsearch-renderer] chromium warmup error:', err && err.message));
   });
   return server;

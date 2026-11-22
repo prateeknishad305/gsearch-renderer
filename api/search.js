@@ -28,6 +28,7 @@ const { send, cors, authOk, unauthorized, maskProxy } = require('./lib/http');
 const { parseShodanOptions, applyShodanOptions, active: shodanOptionsActive } = require('./lib/shodanQuery');
 const { parseResultFilters, applyDomainFilters } = require('./lib/resultFilter');
 const { parseDork, engineSupport, adaptQuery, dedupeResults, enforceDork, isHostSiteTarget } = require('./lib/dork');
+const capability = require('./lib/capability');
 const circuit = require('./lib/circuit');
 const stats = require('./lib/stats');
 const g = require('./lib/google');
@@ -174,6 +175,18 @@ function withGoogleLiteFallback(list) {
   // fail, so a separate chrome attempt only duplicates the slowest path and
   // burns the request budget before the external engines get a turn.
   return list.slice();
+}
+
+// True when this environment cannot serve the request at all: the last
+// measurement found that no engine answered and that there is no usable exit
+// to try. Only engines the measurement knows about are refused, and the
+// refusal can be switched off with CAPABILITY_FASTFAIL=0.
+function environmentCannotServe(engine) {
+  if (String(process.env.CAPABILITY_FASTFAIL || '1') === '0') return false;
+  if (!capability.nothingWorks()) return false;
+  const profile = capability.get();
+  const probed = new Set(Object.keys((profile && profile.engines) || {}));
+  return probed.has(engine) || isGoogleEngine(engine);
 }
 
 // Why a Google dork could not be satisfied, when the proxy pool is the
@@ -325,7 +338,10 @@ function withFallbacks(list, dorkInfo) {
       chain.length = 0;
     }
   }
-  return out.concat(chain);
+  // What this environment can do decides the order of the fallback: the
+  // engines that answer here come first, the ones that were measured as
+  // broken come last. The requested engine always stays in front.
+  return out.concat(capability.orderEngines(chain));
 }
 
 // Codes that mean "this engine could not be fetched from here" rather than a
@@ -1010,12 +1026,51 @@ async function handleSearch(req, res) {
   }
 
   const requested = engineList[0];
+  // Keep the measurement of this environment current. The refresh runs in the
+  // background, so a stale profile only costs accuracy, never latency.
+  if (!capability.isFresh()) capability.refreshInBackground();
   const { noFallback, tryList } = resolveTryList(engineList, req.query, dorkInfo);
   const attemptsDetail = [];
+  // When the last measurement of this environment found that nothing answers
+  // here, say so at once instead of walking the whole chain. It is the
+  // difference between a 10ms answer and an 18s timeout.
+  if (environmentCannotServe(requested)) {
+    const summary = capability.summary();
+    const failed = {
+      engine: requested,
+      requested_engine: requested,
+      fallback: false,
+      engines_tried: [requested],
+      query: q,
+      success: false,
+      code: 'NO_ENGINE_AVAILABLE',
+      error:
+        'No engine can be reached from this environment: the last measurement found ' +
+        'that no engine answered and no usable proxy exit is available.',
+      count: 0,
+      results: [],
+      duration_ms: Date.now() - t0,
+      response_time_ms: Date.now() - t0,
+      auto_fallback: !noFallback && !googleStandalone(),
+      dork: dorkBody(requested),
+      dedupe: wantDedupe,
+    };
+    if (explain) {
+      failed.diagnostics = {
+        mode: 'environment',
+        requested_engine: requested,
+        engines: [],
+        environment: summary,
+      };
+    }
+    return send(res, failed);
+  }
   let lastErr = new Error('no engine produced a result');
   // Set when an engine returned hits that the dork/domain filters removed.
   let dorkFilteredOut = false;
   const deadlineAt = Date.now() + searchBudgetMs();
+  // The engines that answered the last measurement of this environment.
+  const workingHere = new Set(capability.workingEngines());
   let prevEngine = null;
   // The engines that already ran inside the dork race do not run again in the
   // sequential pass: they had their chance and their budget.
@@ -1058,6 +1113,22 @@ async function handleSearch(req, res) {
       return sum + (capable ? base * 2 : base);
     }, 0);
     let engineDeadline = Math.min(deadlineAt, startedAt + Math.max(3000, deadlineAt - startedAt - reserve));
+    // An engine that answers here in 150ms does not need seconds, and one that
+    // was measured as broken should not hold the budget at all. The slice is
+    // measured per environment, so it fits the sandbox the renderer runs in.
+    const minSlice = isGoogleEngine(engine) ? 6000 : 1200;
+    engineDeadline = Math.min(
+      engineDeadline,
+      startedAt + capability.engineBudgetMs(engine, deadlineAt - startedAt - reserve, minSlice),
+    );
+    if (isGoogleEngine(engine) && capability.googleMode() === 'no') {
+      // Google does not work from this environment: the plain HTTP surface
+      // answers with an interstitial and there is no exit that can serve the
+      // operator. The browser may still have an answer, but it must not take
+      // the whole budget away from the engines that do work here.
+      const dead = Math.max(3000, intEnv('LITE_GOOGLE_DEAD_MS', 5000));
+      engineDeadline = Math.min(engineDeadline, startedAt + dead);
+    }
     if (dorkMode && engine === 'google_lite') {
       // Google honours site: only on the exits that serve the modern surface
       // to a clean IP. The browser path must not starve bing/duckduckgo, which
@@ -1092,7 +1163,10 @@ async function handleSearch(req, res) {
                     // same pool. The plain-HTTP engines are the interesting
                     // opponents, they answer in milliseconds.
                     e !== 'chrome' &&
-                    engineSupport(e, dorkInfo).supported.includes('site'),
+                    engineSupport(e, dorkInfo).supported.includes('site') &&
+                    // An engine that does not answer in this environment does
+                    // not belong in a race: it can only waste the budget.
+                    (workingHere.size === 0 || workingHere.has(e)),
                 ),
             )
           : null;
