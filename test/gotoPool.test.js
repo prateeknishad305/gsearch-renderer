@@ -134,3 +134,62 @@ test('tryAcquire gives the lock back when it is free', async () => {
   assert.ok(again);
   again.release();
 });
+
+test('resolveRedirects marks a complete display url as exact', async () => {
+  const out = await resolveRedirects(
+    [
+      {
+        title: 'hit',
+        url: '/goto?url=CAESabc',
+        fallbackUrl: 'https://github.com/org/repo',
+        citeTruncated: false,
+      },
+    ],
+    {
+      limit: 10,
+      budgetMs: 1200,
+      fetchLink: async () => ({ status: 400, body: '<html>nope</html>' }),
+    }
+  );
+  assert.equal(out[0].url, 'https://github.com/org/repo');
+  assert.equal(out[0].resolved, true);
+  assert.equal(out[0].pending, undefined);
+});
+
+test('resolveRedirects keeps a cut short display url pending', async () => {
+  const out = await resolveRedirects(
+    [
+      {
+        title: 'hit',
+        url: '/goto?url=CAESabc',
+        fallbackUrl: 'https://github.com/org/repo',
+        citeTruncated: true,
+      },
+    ],
+    {
+      limit: 10,
+      budgetMs: 1200,
+      fetchLink: async () => ({ status: 400, body: '<html>nope</html>' }),
+    }
+  );
+  assert.equal(out[0].url, 'https://github.com/org/repo');
+  assert.equal(out[0].resolved, undefined);
+});
+
+test('gotoPool keeps a complete display url out of the lossy list', () => {
+  gotoPool.reset();
+  const key = gotoPool.queryKey({ query: 'pool complete', hl: 'en', gl: 'us' });
+  gotoPool.record(key, [
+    { title: 'hit', url: 'https://github.com/org/repo', resolved: true },
+  ]);
+  const filled = gotoPool.fill(key, [
+    {
+      title: 'hit',
+      url: 'https://github.com/org/repo',
+      fallbackUrl: 'https://github.com/org/repo',
+      citeTruncated: false,
+    },
+  ]);
+  assert.equal(filled[0].url, 'https://github.com/org/repo');
+  assert.equal(filled[0].pooled, undefined);
+});

@@ -272,25 +272,32 @@ function otherProxyPool(pool) {
   return datacenter.concat(unknown, residential);
 }
 
-function takeGoogleProxy(pool, exclude) {
+function takeGoogleProxy(pool, exclude, prefer) {
   const skip = exclude instanceof Set ? exclude : new Set();
   const list = (Array.isArray(pool) ? pool : []).filter(Boolean);
   if (!list.length) return null;
-  let unused = list.filter((p) => {
-    const id = proxyIdentity(p);
-    return !googleUsed.has(id) && !skip.has(id);
-  });
-  if (!unused.length) {
-    unused = list.filter((p) => !skip.has(proxyIdentity(p)));
+  const preferred = new Set((Array.isArray(prefer) ? prefer : []).map((p) => proxyIdentity(p)));
+  const pickFrom = (candidates) => {
+    if (!candidates.length) return null;
+    let unused = candidates.filter((p) => {
+      const id = proxyIdentity(p);
+      return !googleUsed.has(id) && !skip.has(id);
+    });
     if (!unused.length) {
-      googleUsed.clear();
-      unused = list.slice();
+      unused = candidates.filter((p) => !skip.has(proxyIdentity(p)));
+      if (!unused.length) {
+        googleUsed.clear();
+        unused = candidates.slice();
+      }
     }
-  }
-  if (!unused.length) return null;
-  const pick = unused[Math.floor(Math.random() * unused.length)];
-  googleUsed.add(proxyIdentity(pick));
-  return pick;
+    if (!unused.length) return null;
+    const pick = unused[Math.floor(Math.random() * unused.length)];
+    googleUsed.add(proxyIdentity(pick));
+    return pick;
+  };
+  const good = list.filter((p) => preferred.has(proxyIdentity(p)));
+  const rest = list.filter((p) => !preferred.has(proxyIdentity(p)));
+  return pickFrom(good) || pickFrom(rest);
 }
 
 function peekStickyGoogleProxy(key) {

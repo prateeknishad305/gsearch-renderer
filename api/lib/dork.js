@@ -173,6 +173,32 @@ function stripOperator(query, key, value) {
   return src;
 }
 
+// Google drops the "site:" operator from the query when the request comes
+// from automated traffic: the SERP that comes back then holds the results of
+// the remaining terms only. The host as a plain term is honoured in that
+// traffic, so the operator is turned into a term and the dork filter keeps
+// the hits on the requested hosts.
+//
+// The host stays unquoted: a quoted host makes Google answer with a page that
+// carries no result links at all.
+//
+// The negated operator is left alone: "-site:reddit.com" is a constraint and
+// the filter enforces it on the results.
+function siteAsTerms(query, targets) {
+  const src = String(query || '');
+  const list = (targets || []).map((t) => normalizeSite(t)).filter(Boolean);
+  if (!list.length) return src;
+  const re = /(?<!-)\bsite:\s*("[^"]+"|[^\s]+)/gi;
+  return src
+    .replace(re, (match, raw) => {
+      const value = normalizeSite(unquote(raw));
+      if (!value) return match;
+      return list.includes(value) ? value : match;
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function stripDeadGoogleOperators(query) {
   let out = String(query || '');
   for (const re of Object.values(DEAD_GOOGLE_OPERATORS)) {
@@ -281,9 +307,43 @@ function resultUrl(item) {
   return unwrapTrackingUrl(String((item && item.url) || ''));
 }
 
+// The address of a hit that the filters can read. A result whose redirect link
+// is still open falls back to the display URL of the page.
+function filterUrl(item) {
+  const current = resultUrl(item);
+  if (/^https?:\/\//i.test(current)) return current;
+  const fallback = unwrapTrackingUrl(String((item && item.fallbackUrl) || ''));
+  if (/^https?:\/\//i.test(fallback)) return fallback;
+  const shown = String((item && item.displayedLink) || '');
+  const m = shown.match(/^([^\s›>]+)/);
+  if (!m) return current;
+  return /^https?:\/\//i.test(m[1]) ? m[1] : `https://${m[1]}`;
+}
+
+// The host of a hit. A result whose redirect link is still open carries the
+// host in the display URL of the page, so the filter can still tell whether
+// the hit belongs to the requested site.
 function hostOfResult(item) {
+  const candidates = [
+    (item && item.url) || '',
+    (item && item.fallbackUrl) || '',
+  ];
+  for (const raw of candidates) {
+    const url = unwrapTrackingUrl(String(raw || ''));
+    if (!/^https?:\/\//i.test(url)) continue;
+    try {
+      const host = new URL(url).hostname;
+      if (host) return host;
+    } catch {
+      /* the next candidate knows more */
+    }
+  }
+  const shown = String((item && item.displayedLink) || '');
+  const m = shown.match(/^([^\s›>]+)/);
+  if (!m) return '';
   try {
-    return new URL(resultUrl(item)).hostname;
+    const raw = /^https?:\/\//i.test(m[1]) ? m[1] : `https://${m[1]}`;
+    return new URL(raw).hostname;
   } catch {
     return '';
   }
@@ -341,7 +401,7 @@ function enforceDork(results, dorkInfo) {
     .map((v) => String(v).replace(/^\./, '').toLowerCase());
   if (filetypes.length) {
     out = out.filter((r) => {
-      const url = resultUrl(r);
+      const url = filterUrl(r);
       return Boolean(url) && filetypes.some((ext) => matchesFiletype(url, ext));
     });
   }
@@ -349,7 +409,7 @@ function enforceDork(results, dorkInfo) {
   const inurls = (dorkInfo.operators && dorkInfo.operators.inurl) || [];
   if (inurls.length) {
     out = out.filter((r) => {
-      const u = resultUrl(r).toLowerCase();
+      const u = filterUrl(r).toLowerCase();
       return inurls.every((tok) => u.includes(String(tok).toLowerCase()));
     });
   }
@@ -375,6 +435,7 @@ module.exports = {
   engineSupport,
   adaptQuery,
   stripOperator,
+  siteAsTerms,
   stripDeadGoogleOperators,
   canonicalUrl,
   unwrapTrackingUrl,
@@ -383,5 +444,7 @@ module.exports = {
   enforceDork,
   hostMatchesSite,
   isHostSiteTarget,
+  hostOfResult,
+  filterUrl,
   CAPABILITY,
 };

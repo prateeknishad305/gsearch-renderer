@@ -9,6 +9,9 @@ const {
   citeToUrl,
   harvestPlainUrls,
   applyPlainUrls,
+  harvestInlineDestinations,
+  applyInlineDestinations,
+  isCompleteCite,
 } = require('../api/lib/googleExtract');
 
 function fakeContext(handler) {
@@ -147,4 +150,72 @@ test('applyPlainUrls keeps a resolved url untouched', () => {
     harvested
   );
   assert.equal(out[0].url, 'https://corrode.dev/blog/async/');
+});
+
+test('harvestInlineDestinations pairs a title with the exact destination', () => {
+  const html = [
+    '<script>window.x=[',
+    '["Rust async runtime roadmap - GitHub",null,"https://www.google.com/favicon.ico","https://github.com",',
+    '["GitHub"],"https://github.com/rust-lang/goals/blob/main/src/2026/roadmap.md",null,null,',
+    '"https://github.com/rust-lang/goals/blob/main/src/2026/roadmap.md"]',
+    ']</script>',
+  ].join('');
+  const list = harvestInlineDestinations(html);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].url, 'https://github.com/rust-lang/goals/blob/main/src/2026/roadmap.md');
+  assert.equal(list[0].host, 'github.com');
+  assert.match(list[0].title, /Rust async runtime roadmap/);
+});
+
+test('applyInlineDestinations replaces the redirect with the exact destination', () => {
+  const inline = [
+    {
+      url: 'https://github.com/rust-lang/goals/blob/main/src/2026/roadmap.md',
+      host: 'github.com',
+      pathname: '/rust-lang/goals/blob/main/src/2026/roadmap.md',
+      title: 'Rust async runtime roadmap - GitHub',
+      tokens: [],
+      slugTokens: [],
+    },
+  ];
+  const out = applyInlineDestinations(
+    [
+      {
+        title: 'Rust async runtime roadmap',
+        url: '/goto?url=CAESabc',
+        gotoHref: '/goto?url=CAESabc',
+        fallbackUrl: 'https://github.com/rust-lang/goals',
+      },
+    ],
+    inline
+  );
+  assert.equal(out[0].url, 'https://github.com/rust-lang/goals/blob/main/src/2026/roadmap.md');
+  assert.equal(out[0].resolved, true);
+  assert.equal(out[0].plainUrl, true);
+  assert.equal(out[0].gotoHref, undefined);
+});
+
+test('applyInlineDestinations does not guess a destination of another host', () => {
+  const inline = [
+    {
+      url: 'https://example.com/other',
+      host: 'example.com',
+      pathname: '/other',
+      title: 'Rust async runtime roadmap',
+      tokens: [],
+      slugTokens: [],
+    },
+  ];
+  const out = applyInlineDestinations(
+    [{ title: 'Rust async runtime roadmap', url: '/goto?url=CAESabc', fallbackUrl: 'https://github.com/rust-lang/goals' }],
+    inline
+  );
+  assert.equal(out[0].url, '/goto?url=CAESabc');
+});
+
+test('a display url that is not cut short is the address of the hit', () => {
+  assert.equal(isCompleteCite({ fallbackUrl: 'https://github.com/org/repo', citeTruncated: false }), true);
+  assert.equal(isCompleteCite({ fallbackUrl: 'https://github.com/org/repo', citeTruncated: true }), false);
+  assert.equal(isCompleteCite({ fallbackUrl: 'https://github.com/org/repo' }), false);
+  assert.equal(isCompleteCite({ url: 'https://github.com/org/repo' }), false);
 });

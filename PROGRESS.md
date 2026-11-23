@@ -1,5 +1,56 @@
 # Progress
 
+## 2026-11-22 - Google dork hits land exact and fast
+
+- A display URL of a card is cut short only when it carries an ellipsis. A
+  display URL that is complete is the address of the hit itself, so the hit is
+  exact now: the extractor marks it (`citeTruncated`), the filter keeps the
+  state (`google.js`), and the resolver and the fanout report such a hit as
+  `resolved` instead of `pending`. The pool only asks for the links that are
+  really open (`isCompleteCite`).
+- The inline data of the result page carries the destination of every hit next
+  to its title (`[title, null, icon, host, [source], url, ...]`). The extractor
+  reads it inside the page (`INLINE_HARVEST_IN_PAGE`, 100-300ms instead of a
+  500kB transfer), pairs the title with the destination and replaces the
+  encrypted link before the fanout runs. A destination is only used when the
+  host matches and the title matches without a tie.
+- The proxy race is dork aware now: a render whose every hit is on another host
+  does not win the race. The race asks the next exits instead of the request
+  spending a whole retry round on a broad SERP. The race gives up after two
+  batches and reports the broad answer as "filtered" (`DORK_FILTERED`), so the
+  chain does not burn the budget of the other engines.
+- The exits that answered a site dork with hits of that site are remembered
+  (`api/lib/googleIp.js`, `recordScoped`/`isScoped`) and asked first. The exits
+  that answered a broad SERP are not asked first any more.
+- An exit renders one query at a time: a second render on the same exit gets a
+  broader answer from Google. The request does not line up behind the other
+  render any more, it asks another exit (`GOOGLE_LOCK_WAIT_MS`, default 0).
+  That removed the 8s lock waits that made a request wait for an exit that was
+  already busy.
+- The background worker that resolves the redirect links of a hit does not hold
+  that render lock any more (`api/lib/googleLock.js` keeps a lock space per
+  job). It held the exit for up to two minutes, and the request that came in
+  the meantime skipped the exit and fell back to another engine.
+- The pages of a request run in parallel now (`GOOGLE_PAGE_PARALLEL`, default
+  on) and the width of the race shrinks with the number of pages, because the
+  pages and the race share the browser slots.
+- The defaults follow the machine: one browser context more than the cores
+  (`BROWSER_WORKERS`, `PROXY_RACE`, default `cpus + 1`, capped at 4). Three
+  workers measured best on two cores, four workers were slower (CPU contention).
+- The foreground fanout waits 700ms (`GOTO_FANOUT_BUDGET_MS`) and is skipped
+  when fewer than four links are open. The rest of the links are resolved by the
+  background pool.
+- `GOOGLE_TIMING=1` logs the slot wait, the time of an attempt and the phases
+  of a render, so a slow request can be read from the log.
+
+Verified locally (live, through the datacenter proxy pool, two dorks in
+parallel):
+
+- `num=10` -> 8.8s, 10.9s, 13.9s and 3.1s wall, both dorks answered by Google,
+  1-10 on-site hits per dork, nearly all of them exact
+- `num=20` -> 5.7s and 19.2s wall, 7-9 on-site hits per dork, nearly all exact
+- `npm test` -> 242/242 pass
+
 ## 2026-11-22 - Google redirect links keep resolving in the background
 
 - The redirect endpoint answers a plain `GET` with a `302` and the destination

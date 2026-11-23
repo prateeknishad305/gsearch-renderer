@@ -240,7 +240,7 @@ function searchBudgetMs(engine) {
   return requestTimeoutMs();
 }
 
-function buildGoogleTries(explicitProxy, stickyKey) {
+function buildGoogleTries(explicitProxy, stickyKey, scoped) {
   if (explicitProxy) return [g.preferHttp(explicitProxy)];
   if (process.env.PROXY_SERVER === undefined) {
     try {
@@ -252,6 +252,20 @@ function buildGoogleTries(explicitProxy, stickyKey) {
   }
   let pool = uniqueHosts(googleProxyPool(getShardPool()).map((p) => g.preferHttp(p)));
   pool = googleIp.pickOpen(pool);
+  // An exit that answered a site dork with hits of that site is asked first
+  // too: the other exits answer with a broad SERP, and the render of a broad
+  // SERP is a render that is thrown away. The exits that rendered Google a
+  // moment ago come next: Google blocks a fresh datacenter address faster
+  // than it blocks an address that is already serving results.
+  const scopedPool = [];
+  const goodPool = [];
+  const restPool = [];
+  for (const p of pool) {
+    if (scoped && googleIp.isScoped(p)) scopedPool.push(p);
+    else if (googleIp.isGood(p)) goodPool.push(p);
+    else restPool.push(p);
+  }
+  const ordered = scopedPool.concat(goodPool, restPool);
   const tries = [];
   const seen = new Set();
   const sticky = peekStickyGoogleProxy(stickyKey);
@@ -266,7 +280,7 @@ function buildGoogleTries(explicitProxy, stickyKey) {
   }
   const max = Math.min(pool.length, retryAttempts(intEnv('GOOGLE_PROXY_ATTEMPTS', intEnv('PROXY_ATTEMPTS', 8))));
   while (tries.length < max) {
-    const next = takeGoogleProxy(pool, seen);
+    const next = takeGoogleProxy(ordered, seen, goodPool);
     if (!next) break;
     const id = proxyIdentity(next);
     if (seen.has(id)) break;
@@ -281,10 +295,10 @@ function buildGoogleTries(explicitProxy, stickyKey) {
   return usable.length ? usable : [null];
 }
 
-function buildTries(explicitProxy, proxyless, engine, stickyKey) {
+function buildTries(explicitProxy, proxyless, engine, stickyKey, scoped) {
   const google = isGoogleEngine(engine);
   if (proxyless) return [null];
-  if (google) return buildGoogleTries(explicitProxy, stickyKey);
+  if (google) return buildGoogleTries(explicitProxy, stickyKey, scoped);
   if (explicitProxy) return [explicitProxy];
   try {
     const { getLivePool, refreshLivePool } = require('./lib/proxyFetch');
@@ -432,7 +446,19 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
   let duration = 0;
   let extras = null;
   let lastErr = new Error('no search attempt could be made');
+  let filteredOut = false;
   const stickyKey = isGoogleEngine(engine) ? `g:${query}|${hl}|${gl}` : '';
+  // Google drops the "site:" operator on automated traffic and answers with a
+  // broad SERP. The render that comes back from such an exit is useless for a
+  // site dork, so the race skips it and takes the answer of another exit
+  // instead of spending a whole retry round on it.
+  const dorkInfo = parseDork(query);
+  const dorkScoped = isGoogleEngine(engine) && dorkInfo.site_targets.length > 0;
+  // The batches that answered with a broad SERP are counted for the whole
+  // request, not for every page: the pages run in parallel and share the
+  // browser slots, so a second broad batch on every page would multiply the
+  // renders of the request.
+  let filteredBatches = 0;
 
   async function fetchPage(offset) {
     let pageResults = null;
@@ -441,14 +467,18 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
     let localAttempts = 0;
     let err = lastErr;
     let pageExtras = null;
-    const candidates = buildTries(proxy, effectiveProxyless, engine, stickyKey);
+    let filteredResults = null;
+    const candidates = buildTries(proxy, effectiveProxyless, engine, stickyKey, dorkScoped);
     if (!candidates.length) {
       const e = new Error('no usable proxy or direct exit');
       e.code = 'NO_ATTEMPT';
       return { pageResults: null, used: null, dur: 0, localAttempts: 0, err: e };
     }
     let skipProxies = false;
-    const width = proxyRace.raceWidth();
+    // The pages of a request run in parallel, so every page needs fewer exits
+    // of its own: the width of the race and the number of pages share the
+    // browser slots.
+    const width = Math.max(1, proxyRace.raceWidth() - (parallel ? pageCount - 1 : 0));
 
     async function attempt(candidate, signal) {
       if (signal && signal.aborted) {
@@ -477,7 +507,9 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
         throw e;
       }
       if (isGoogleEngine(engine) && candidate) {
-        const ok = await g.probeProxy(candidate);
+        // The probe is only a reachability check. An exit that rendered Google
+        // a moment ago is known to work, so the extra request is skipped.
+        const ok = googleIp.isGood(candidate) ? true : await g.probeProxy(candidate);
         if (!ok) {
           googleIp.record(candidate, 'ERROR');
           const e = new Error('probe failed');
@@ -486,8 +518,23 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
         }
       }
       localAttempts += 1;
+      const attemptStart = Date.now();
       try {
-        const r = await runQuery({ engine, query, num: perPage, start: offset, hl, gl, proxy: candidate, debug, browser: renderBrowser, tbs, before, after, deadlineAt: deadline });
+        const r = await runQuery({ engine, query, num: perPage, start: offset, hl, gl, proxy: candidate, debug, browser: renderBrowser, tbs, before, after, deadlineAt: deadline, signal });
+        if (String(process.env.GOOGLE_TIMING || '0') === '1' && Date.now() - attemptStart >= 1000) {
+          console.error(`[attempt] engine=${engine} took ${Date.now() - attemptStart}ms (render ${r.duration_ms}ms)`);
+        }
+        if (dorkScoped) {
+          const kept = enforceDork(r.results || [], dorkInfo);
+          googleIp.recordScoped(candidate, kept.length > 0);
+          if (!kept.length && (r.results || []).length) {
+            const e = new Error('site filter removed every hit of this exit');
+            e.code = 'DORK_FILTERED';
+            e.duration_ms = r.duration_ms;
+            e.rawResults = r.results;
+            throw e;
+          }
+        }
         if (candidate) googleIp.record(candidate, 'OK');
         return { pageResults: r.results, used: candidate, dur: r.duration_ms, extras: r.extras || null };
       } catch (caught) {
@@ -511,11 +558,33 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
       } catch (caught) {
         err = caught;
         if (caught && caught.code === 'UNKNOWN_ENGINE') throw caught;
+        if (caught && caught.code === 'DORK_FILTERED') {
+          // The exit answered, but every hit was on another host. One more
+          // batch of exits is asked; when that one is broad as well, the broad
+          // answer is kept and reported as "filtered" instead of burning the
+          // whole pool of exits.
+          filteredOut = true;
+          filteredBatches += 1;
+          if (caught.duration_ms) dur = caught.duration_ms;
+          if (caught.rawResults && caught.rawResults.length) filteredResults = caught.rawResults;
+          if (filteredBatches >= 2) break;
+        }
+        if (String(process.env.GOOGLE_TIMING || '0') === '1') {
+          const why = String((caught && caught.message) || caught).replace(/\s+/g, ' ').slice(0, 140);
+          console.error(`[attempt] engine=${engine} code=${(caught && caught.code) || 'ERROR'} msg=${why}`);
+        }
         if (isGoogleEngine(engine)) dropStickyGoogleProxy(stickyKey);
         if (isHardBlock(caught)) {
           if (isGoogleEngine(engine)) skipProxies = true;
         }
       }
+    }
+    if (!pageResults && filteredResults) {
+      // The exits answered, none of them with hits of the requested site. The
+      // hits are returned as they are, the caller filters them and reports the
+      // honest answer.
+      pageResults = filteredResults;
+      filteredOut = true;
     }
     if (!pageResults && effectiveProxyless && isNetFail(err) && String(process.env.PROXYLESS_STRICT || '0') !== '1') {
       for (const candidate of buildTries(null, false, engine, stickyKey)) {
@@ -541,7 +610,7 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
        e.code = late ? 'TIMEOUT' : 'NO_ATTEMPT';
        err = e;
      }
-      return { pageResults, used, dur, localAttempts, err, extras: pageExtras };
+      return { pageResults, used, dur, localAttempts, err, extras: pageExtras, filteredOut };
   }
 
   const parallel =
@@ -555,6 +624,7 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
     for (const one of settled) {
       attempts += one.localAttempts;
       lastErr = one.err || lastErr;
+      if (one.filteredOut) filteredOut = true;
       if (!one.pageResults) continue;
       pagesFetched += 1;
       duration += one.dur;
@@ -573,6 +643,7 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
       const one = await fetchPage(start + i * step);
       attempts += one.localAttempts;
       lastErr = one.err || lastErr;
+      if (one.filteredOut) filteredOut = true;
       if (!one.pageResults) {
         if (merged.length === 0) throw lastErr;
         break;
@@ -607,12 +678,17 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
 
   if (merged.length === 0) {
     circuit.record(engine, lastErr && lastErr.code ? lastErr.code : 'ERROR');
+    if (filteredOut) {
+      const e = Object.assign(new Error('site filter removed every hit'), { code: 'DORK_FILTERED' });
+      e.duration_ms = duration;
+      throw e;
+    }
     throw lastErr;
   }
   circuit.record(engine, 'OK');
   const enrichExtras = await attachEnrich(enrich);
-  const mergedExtras = Object.keys(extras || {}).length || Object.keys(enrichExtras).length
-    ? { ...(extras || {}), ...enrichExtras }
+  const mergedExtras = Object.keys(extras || {}).length || Object.keys(enrichExtras || {}).length
+    ? { ...(extras || {}), ...(enrichExtras || {}) }
     : null;
   return {
     results: merged.slice(0, autoPages ? Math.min(MAX_NUM, merged.length) : cap),
@@ -623,6 +699,7 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
     pages_fetched: pagesFetched,
     pages_requested: pageCount,
     extras: mergedExtras,
+    filteredOut,
   };
 }
 
@@ -933,19 +1010,55 @@ async function handleSearch(req, res) {
     const engineDeadline = Math.min(deadlineAt, startedAt + Math.max(4000, deadlineAt - startedAt - reserve));
     try {
       const engineQuery = dorkMode ? adaptQuery(q, engine) : q;
-      const r = await searchEngine({ engine, query: engineQuery, num, pages, start, hl, gl, proxy, debug, autoPages, proxyless, liteOnly, renderOnly, browser, browserReq, deadlineAt: engineDeadline, tbs, before, after });
-      const fetched = (r.results || []).length;
-      let results = shodanOptionsActive(shodanOpts)
-        ? applyShodanOptions(r.results, shodanOpts)
-        : r.results;
-      results = applyDomainFilters(results, resultFilters);
-      if (dorkMode) results = enforceDork(results, dorkInfo);
+      // Google drops the "site:" operator on automated traffic and answers
+      // with a broad SERP, so every hit is on another host and the dork filter
+      // empties the list. Another exit often answers with the filtered SERP,
+      // so the engine is asked again before the chain moves on.
+      const dorkRetries = isGoogleEngine(engine) && dorkMode ? intEnv('GOOGLE_DORK_RETRIES', 1) : 0;
+      let r = null;
+      let fetched = 0;
+      let results = [];
+      let filteredAny = false;
+      for (let attempt = 0; attempt <= dorkRetries; attempt += 1) {
+        r = await searchEngine({ engine, query: engineQuery, num, pages, start, hl, gl, proxy, debug, autoPages, proxyless, liteOnly, renderOnly, browser, browserReq, deadlineAt: engineDeadline, tbs, before, after });
+        fetched = (r.results || []).length;
+        results = shodanOptionsActive(shodanOpts)
+          ? applyShodanOptions(r.results, shodanOpts)
+          : r.results;
+        results = applyDomainFilters(results, resultFilters);
+        if (dorkMode) {
+          const kept = enforceDork(results, dorkInfo);
+          if (!kept.length && results.length) filteredAny = true;
+          results = kept;
+        }
+        // The race already asked several exits when the site filter emptied
+        // the list. Another round would only repeat the same broad SERP.
+        if (r.filteredOut) {
+          filteredAny = true;
+          break;
+        }
+        if (results.length || fetched === 0 || attempt === dorkRetries) break;
+        if (Date.now() >= engineDeadline - 2000) break;
+      }
       if (wantDedupe) results = dedupeResults(results, num);
       results = withRanks(results);
-      if (results.length === 0 && fetched > 0) {
+      if (results.length === 0 && (fetched > 0 || filteredAny)) {
         // The engine did answer, every hit was dropped by the site:/filetype:
         // filter. That is a real answer, not an unreachable engine.
         dorkFilteredOut = true;
+        attemptsDetail.push({
+          engine,
+          success: false,
+          code: 'EMPTY_RESULTS',
+          duration_ms: r.duration_ms,
+        });
+        lastErr = Object.assign(new Error('No results matched'), { code: 'EMPTY_RESULTS' });
+        // A site: dork that Google answered with a broad SERP cannot be saved
+        // by another engine: the plain HTTP engines do not honour the operator
+        // on this traffic either, so the chain would burn the whole budget for
+        // the same empty answer.
+        if (dorkMode && isGoogleEngine(engine)) break;
+        continue;
       }
       if (results.length === 0) {
         attemptsDetail.push({
@@ -995,6 +1108,12 @@ async function handleSearch(req, res) {
         if (r.extras.suggestions) body.suggestions = r.extras.suggestions;
         if (r.extras.news) body.news = r.extras.news;
       }
+      if (debug && r.debugHtml) body.debug_html = r.debugHtml;
+      if (String(process.env.GOOGLE_TIMING || '0') === '1') {
+        console.error(
+          `[timing] request engine=${engine} wall=${Date.now() - t0}ms engine=${r.duration_ms}ms attempts=${JSON.stringify(attemptsDetail)}`
+        );
+      }
       if (explain) {
         body.diagnostics = {
           mode: 'fallback',
@@ -1009,6 +1128,21 @@ async function handleSearch(req, res) {
       if (useCache && results.length && engine === requested) cache.set(cacheKey, body);
       return send(res, body);
     } catch (err) {
+      if (err && err.code === 'DORK_FILTERED') {
+        // The engine answered, but every hit was on another host. The race
+        // tried several exits, so the answer is final: another engine does not
+        // honour the operator on this traffic either.
+        dorkFilteredOut = true;
+        attemptsDetail.push({
+          engine,
+          success: false,
+          code: 'EMPTY_RESULTS',
+          error_code: 'DORK_FILTERED',
+          duration_ms: err.duration_ms || Date.now() - startedAt,
+        });
+        lastErr = Object.assign(new Error('No results matched'), { code: 'EMPTY_RESULTS' });
+        break;
+      }
       attemptsDetail.push({
         engine,
         success: false,

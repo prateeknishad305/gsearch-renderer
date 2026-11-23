@@ -31,6 +31,7 @@ const {
   parseDork,
   isHostSiteTarget,
   stripOperator,
+  siteAsTerms,
   stripDeadGoogleOperators,
 } = require('./dork');
 
@@ -92,9 +93,13 @@ function buildLiteUrl({ q, num = 10, start = 0, hl, gl, tbs, before, after, prox
   // site targets Google ORs them itself, so the operators stay in the query.
   const dork = parseDork(query);
   const targets = dork.site_targets.filter(isHostSiteTarget);
-  if (targets.length === 1) {
-    query = stripOperator(query, 'site', targets[0]);
-    p.set('as_sitesearch', targets[0]);
+  if (targets.length) {
+    // Google drops the "site:" operator from the query on automated traffic
+    // and it ignores "as_sitesearch", but the host as a plain term is
+    // honoured. The operator becomes a term, the parameter stays as well and
+    // the dork filter keeps the hits on the requested hosts.
+    query = siteAsTerms(query, targets);
+    if (targets.length === 1) p.set('as_sitesearch', targets[0]);
   }
   // as_filetype is honoured by Google and is echoed back into the query box,
   // so the file type survives even when the operator is stripped from q.

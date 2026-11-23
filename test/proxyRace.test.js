@@ -37,7 +37,7 @@ test('raceWidth follows the core count and stays in 1..16', () => {
   const prev = process.env.PROXY_RACE;
   delete process.env.PROXY_RACE;
   const cores = Math.max(1, os.cpus().length);
-  assert.equal(raceWidth(), Math.max(1, Math.min(4, cores)));
+  assert.equal(raceWidth(), Math.max(1, Math.min(4, cores + 1)));
   assert.ok(raceWidth() >= 1 && raceWidth() <= 16);
   process.env.PROXY_RACE = '12';
   assert.equal(raceWidth(), 12);

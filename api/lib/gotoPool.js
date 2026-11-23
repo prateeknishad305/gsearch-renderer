@@ -14,6 +14,7 @@
 // up with the hits the page did not manage to deliver.
 
 const { isGoogleRel } = require('./gotoResolve');
+const { isCompleteCite } = require('./googleExtract');
 
 function intEnv(name, dflt) {
   const v = parseInt(process.env[name], 10);
@@ -148,7 +149,7 @@ function fill(key, results) {
   return list.map((r) => {
     if (!r) return r;
     const current = String(r.url || '');
-    const lossy = !/^https?:\/\//i.test(current) || current === r.fallbackUrl;
+    const lossy = !/^https?:\/\//i.test(current) || (current === r.fallbackUrl && !isCompleteCite(r));
     if (!lossy) return r;
     const known = lookup(key, r);
     if (!known || known === current) return r;
@@ -188,19 +189,30 @@ function pending(results) {
 }
 
 async function runJob(job) {
-  const { resolveGoogleRedirectsPlain } = require('./engines');
+  const { resolveFanout } = require('./gotoFanout');
   const lock = require('./googleLock');
-  const held = await lock.tryAcquire(job.proxy, 3000);
+  const held = await lock.tryAcquire(job.proxy, 3000, 'goto');
   if (!held) return;
   try {
     const items = job.items.map((i) => ({ title: i.title, url: i.href, fallbackUrl: i.fallbackUrl }));
-    const deadlineAt = Date.now() + (job.budgetMs || JOB_BUDGET_MS);
-    const out = await resolveGoogleRedirectsPlain(job.proxy, items, items.length, {
+    const budgetMs = job.budgetMs || JOB_BUDGET_MS;
+    const deadlineAt = Date.now() + budgetMs;
+    // The links are spread over the whole pool: the redirect endpoint answers
+    // the first request of an exit right away and punishes a burst, so one
+    // link per exit and per wave is what fills the pool fastest.
+    const out = await resolveFanout(items, {
+      limit: items.length,
+      primaryProxy: job.proxy,
+      budgetMs,
       deadlineAt,
-      budgetMs: job.budgetMs || JOB_BUDGET_MS,
       // Nobody waits for the background job: a challenge may take longer here
       // than in the request, the destination is worth it.
-      maxWait: job.budgetMs || JOB_BUDGET_MS,
+      retryWaitMs: budgetMs,
+      timeoutMs: intEnv('GOTO_BG_TIMEOUT_MS', 8000),
+      // The background worker asks for minutes, the request asks for seconds,
+      // and they share the same pool of exits. One exit per link keeps the
+      // fresh exits for the request, which is the one that waits for them.
+      redundancy: intEnv('GOTO_BG_REDUNDANCY', 1),
     });
     const known = out.filter((r) => r && /^https?:\/\//i.test(String(r.url || '')) && r.url !== r.fallbackUrl);
     if (known.length) record(job.key, known);

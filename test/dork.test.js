@@ -207,3 +207,33 @@ test('dedupeResults removes canonical duplicates and respects cap', () => {
   assert.deepEqual(dedupeResults(list).map((r) => r.url), ['https://a.com/x/', 'https://b.com/y']);
   assert.equal(dedupeResults(list, 1).length, 1);
 });
+
+test('hostOfResult falls back to the display URL of an open redirect', () => {
+  const { hostOfResult, filterUrl } = require('../api/lib/dork');
+  const row = {
+    title: 'hit',
+    url: '/goto?url=CAESabc',
+    gotoHref: '/goto?url=CAESabc',
+    displayedLink: 'https://github.com › org › repo',
+  };
+  assert.equal(hostOfResult(row), 'github.com');
+  assert.equal(filterUrl(row), 'https://github.com');
+});
+
+test('hostOfResult prefers the display URL when the redirect is open', () => {
+  const { hostOfResult } = require('../api/lib/dork');
+  const row = {
+    title: 'hit',
+    url: '/goto?url=CAESabc',
+    fallbackUrl: 'https://github.com/org/repo',
+    displayedLink: 'https://github.com › org › repo',
+  };
+  assert.equal(hostOfResult(row), 'github.com');
+});
+
+test('siteAsTerms turns a site target into a plain host term', () => {
+  const { siteAsTerms } = require('../api/lib/dork');
+  assert.equal(siteAsTerms('site:github.com rust async', ['github.com']), 'github.com rust async');
+  assert.equal(siteAsTerms('rust async', []), 'rust async');
+  assert.equal(siteAsTerms('site:github.com rust', ['github.com']), 'github.com rust');
+});

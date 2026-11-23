@@ -294,13 +294,13 @@ test('dork operators survive the lite url without being mangled', () => {
   assert.equal(both.searchParams.get('as_sitesearch'), 'github.com');
   assert.equal(
     both.searchParams.get('q'),
-    '-site:reddit.com rust',
+    'github.com -site:reddit.com rust',
     'the excluded host must stay in the query as a constraint'
   );
 
   const two = new URL(googleLite.buildLiteUrl({ q: 'site:a.com site:b.com test' }).url);
   assert.equal(two.searchParams.get('as_sitesearch'), null, 'only one target fits the parameter');
-  assert.equal(two.searchParams.get('q'), 'site:a.com site:b.com test');
+  assert.equal(two.searchParams.get('q'), 'a.com b.com test');
 
   const file = new URL(googleLite.buildLiteUrl({ q: 'filetype:pdf rust language' }).url);
   assert.equal(file.searchParams.get('as_filetype'), 'pdf');

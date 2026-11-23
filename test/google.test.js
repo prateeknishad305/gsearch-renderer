@@ -29,11 +29,23 @@ test('as_sitesearch is omitted for TLD site:.com', () => {
   assert.equal(new URL(u).searchParams.get('as_sitesearch'), null);
 });
 
-test('the modern URL keeps the site: operator in the query text', () => {
+test('the modern URL turns the site: operator into a host term', () => {
   const u = g.buildSearchUrl({ q: 'site:example.com login', num: 10, start: 0, hl: 'en', gl: 'us' });
   const p = new URL(u).searchParams;
-  assert.equal(p.get('q'), 'site:example.com login');
+  assert.equal(p.get('q'), 'example.com login');
   assert.equal(p.get('as_sitesearch'), 'example.com');
+});
+
+test('the modern URL keeps the site: operator when GOOGLE_SITE_OPERATOR is on', () => {
+  process.env.GOOGLE_SITE_OPERATOR = '1';
+  try {
+    const u = g.buildSearchUrl({ q: 'site:example.com login', num: 10, start: 0, hl: 'en', gl: 'us' });
+    const p = new URL(u).searchParams;
+    assert.equal(p.get('q'), 'site:example.com login');
+    assert.equal(p.get('as_sitesearch'), null);
+  } finally {
+    delete process.env.GOOGLE_SITE_OPERATOR;
+  }
 });
 
 test('the modern URL keeps the filetype: operator in the query text', () => {
@@ -177,6 +189,20 @@ test('failing one port skips every port on that host', () => {
   ip.reset();
 });
 
+test('an exit that answered a site dork with hits of that site is remembered', () => {
+  ip.reset();
+  const good = 'http://u:p@scoped.example:8080';
+  const broad = 'http://u:p@broad.example:8080';
+  ip.recordScoped(good, true);
+  ip.recordScoped(broad, false);
+  assert.equal(ip.isScoped(good), true);
+  assert.equal(ip.isScoped(broad), false);
+  const snap = ip.snapshot();
+  assert.equal(snap['scoped.example'].scoped, true);
+  assert.equal(snap['broad.example'].scoped, false);
+  ip.reset();
+});
+
 test('session sticky expires after N uses', () => {
   session.reset();
   const p = 'http://u:p@exit.example:8080';
@@ -210,8 +236,12 @@ test('cookies set CONSENT and SOCS like pre-102', () => {
   assert.equal(list.some((c) => c.name === 'SOCS' && c.value === 'CAI'), true);
 });
 
-test('pageParallel default off for google', () => {
-  assert.equal(g.pageParallel(), false);
+test('pageParallel defaults on for google', () => {
+  const prev = process.env.GOOGLE_PAGE_PARALLEL;
+  delete process.env.GOOGLE_PAGE_PARALLEL;
+  assert.equal(g.pageParallel(), true);
+  if (prev === undefined) delete process.env.GOOGLE_PAGE_PARALLEL;
+  else process.env.GOOGLE_PAGE_PARALLEL = prev;
 });
 
 test('google jitter defaults to 0', () => {

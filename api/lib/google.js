@@ -3,7 +3,7 @@
 const net = require('net');
 const { URL } = require('url');
 const { isGarbageUrl, isAiModeTitle } = require('./resultFilter');
-const { parseDork, isHostSiteTarget } = require('./dork');
+const { parseDork, isHostSiteTarget, siteAsTerms } = require('./dork');
 
 function envFlag(name, dflt) {
   const raw = process.env[name];
@@ -118,11 +118,14 @@ function buildSearchUrl({ q, num, start, hl, gl, proxy, viewport, tbs, before, a
   p.set('gl', geo.gl);
   const dork = parseDork(query);
   const siteTargets = dork.site_targets;
-  if (siteTargets.length === 1 && isHostSiteTarget(siteTargets[0])) {
-    // The modern Google UI ignores "as_sitesearch": only the operator inside
-    // the query text filters the results. The parameter is kept as well, it
-    // costs nothing and the basic HTML interface honours it.
-    p.set('as_sitesearch', siteTargets[0]);
+  if (siteTargets.length && siteTargets.every((t) => isHostSiteTarget(t)) && !envFlag('GOOGLE_SITE_OPERATOR', false)) {
+    // The modern Google UI ignores "as_sitesearch" and it drops the "site:"
+    // operator from the query on automated traffic: the SERP that comes back
+    // then holds the results of the remaining terms only. The host as a plain
+    // term is honoured, so the operator becomes a term and the dork filter
+    // keeps the hits on the requested hosts.
+    query = siteAsTerms(query, siteTargets);
+    if (siteTargets.length === 1) p.set('as_sitesearch', siteTargets[0]);
   }
   const filetypes = []
     .concat(dork.operators.filetype || [])
@@ -327,15 +330,18 @@ async function attachRoutes(page) {
 }
 
 function navWaitUntil() {
-  return envFlag('GOOGLE_NAV_COMMIT', false) ? 'commit' : 'domcontentloaded';
+  // "commit" returns as soon as the response starts: the SERP is read with a
+  // selector wait, so waiting for the whole DOM (scripts, styles, images)
+  // only adds seconds without adding a single result.
+  return envFlag('GOOGLE_NAV_COMMIT', true) ? 'commit' : 'domcontentloaded';
 }
 
 function navTimeoutMs() {
-  return firstInt(['GOOGLE_NAV_MS', 'NAVIGATION_TIMEOUT'], 12000);
+  return firstInt(['GOOGLE_NAV_MS', 'NAVIGATION_TIMEOUT'], 9000);
 }
 
 function readyTimeoutMs() {
-  return firstInt(['GOOGLE_READY_MS', 'RESULT_TIMEOUT'], 8000);
+  return firstInt(['GOOGLE_READY_MS', 'RESULT_TIMEOUT'], 4500);
 }
 
 function postReadyDelayMs(hasH3) {
@@ -344,7 +350,7 @@ function postReadyDelayMs(hasH3) {
 }
 
 function pageParallel() {
-  return envFlag('GOOGLE_PAGE_PARALLEL', false);
+  return envFlag('GOOGLE_PAGE_PARALLEL', true);
 }
 
 function skipSocksAlt() {
@@ -533,8 +539,10 @@ function filterResults(results) {
     // of a hit is cut short, the redirect link is still open and the exact
     // destination has to stay recognisable.
     if (r.fallbackUrl) item.fallbackUrl = String(r.fallbackUrl);
+    if (typeof r.citeTruncated === 'boolean') item.citeTruncated = r.citeTruncated;
     if (r.gotoHref) item.gotoHref = String(r.gotoHref);
     if (r.resolved) item.resolved = true;
+    if (r.pending) item.pending = true;
     if (r.plainUrl) item.plainUrl = true;
     // Same shape as the lite path and the Custom Search API: an explicit rank.
     item.rank = out.length + 1;

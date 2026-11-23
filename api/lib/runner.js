@@ -1,8 +1,10 @@
 'use strict';
 
 const { withPage } = require('./browserPool');
-const { ENGINES, detectBlock, resolveGoogleRedirects, resolveGoogleRedirectsPlain } = require('./engines');
+const { ENGINES, detectBlock, resolveGoogleRedirects } = require('./engines');
 const gotoPool = require('./gotoPool');
+const { resolveFanout } = require('./gotoFanout');
+const { hrefOf } = require('./gotoResolve');
 const { toShodanHost } = require('./shodanShape');
 const { enrichShodanHosts } = require('./internetdb');
 const g = require('./google');
@@ -28,38 +30,76 @@ function unpackParse(raw) {
 
 // Reads the destinations of the encrypted Google redirect links.
 //
-// The plain transport is tried first: it asks the redirect endpoint over HTTPS
-// through the same exit, which is quick and does not need the browser. The
-// links it cannot read are handed to the browser context, which has the
-// cookies of the render.
+// The links are spread over the exits of the pool: Google throttles the
+// redirect endpoint per exit, so one exit for twenty links ends in a long
+// challenge wait, while five exits for four links each answer in about a
+// second. The links that stay open are handed to the browser context for a
+// short attempt (it has the cookies of the render) and to the background pool
+// for the rest, so the request never waits for a long challenge.
 async function resolveGotoLinks({ context, proxy, results, num, deadlineAt }) {
   if (!g.followGoto()) return results;
   const list = Array.isArray(results) ? results : [];
   if (!list.length) return list;
   const limit = num * 2;
-  const plainBudget = intEnv('GOTO_PLAIN_BUDGET_MS', 6000);
+
   const now = Date.now();
-  const plainDeadline = Math.min(
-    Number.isFinite(deadlineAt) ? deadlineAt : now + plainBudget,
-    now + plainBudget
+  // The links that the wave does not answer are handed to the background pool,
+  // so the request only waits for the answers that are quick. A wave that
+  // answers most of its links is done in a few hundred milliseconds, the
+  // budget is the cap for the slow ones.
+  const openLinks = list.filter((r) => hrefOf(r)).length;
+  const fanoutBudget = openLinks >= 4 ? intEnv('GOTO_FANOUT_BUDGET_MS', 700) : 0;
+  const fanoutDeadline = Math.min(
+    Number.isFinite(deadlineAt) ? deadlineAt : now + fanoutBudget,
+    now + fanoutBudget
   );
   let out = list;
   if (String(process.env.GOTO_DEBUG || '0') === '1') {
-    const links = list.filter((r) => /^\/(?:goto|url)\?/i.test(String(r.url || ''))).length;
-    console.error(`[goto] plain start links=${links} budget=${plainBudget} proxy=${proxy ? 'yes' : 'no'}`);
+    const links = list.filter((r) => hrefOf(r)).length;
+    console.error(`[goto] fanout start links=${links} budget=${fanoutBudget} proxy=${proxy ? 'yes' : 'no'}`);
   }
-  if (proxy) {
-    out = await resolveGoogleRedirectsPlain(proxy, out, limit, {
-      deadlineAt: plainDeadline,
-      budgetMs: plainBudget,
+  const t0 = Date.now();
+  if (fanoutBudget > 0) {
+    out = await resolveFanout(out, {
+      limit,
+      primaryProxy: proxy,
+      budgetMs: fanoutBudget,
+      deadlineAt: fanoutDeadline,
     });
   }
-  return resolveGoogleRedirects(context, out, limit, { deadlineAt });
+  if (String(process.env.GOTO_DEBUG || '0') === '1') {
+    const open = out.filter((r) => hrefOf(r)).length;
+    console.error(`[goto] fanout done open=${open} in ${Date.now() - t0}ms`);
+  }
+
+  // The browser context still has a chance on the links that are open, but it
+  // only gets a short window: a challenge that asks for more is not worth the
+  // wait of the caller.
+  const stillOpen = out.filter((r) => hrefOf(r)).length;
+  const browserBudget = intEnv('GOTO_BROWSER_BUDGET_MS', 0);
+  if (stillOpen && browserBudget > 0) {
+    out = await resolveGoogleRedirects(context, out, limit, {
+      deadlineAt: Math.min(
+        Number.isFinite(deadlineAt) ? deadlineAt : Date.now() + browserBudget,
+        Date.now() + browserBudget
+      ),
+      budgetMs: browserBudget,
+      maxWait: intEnv('GOTO_BROWSER_MAX_WAIT', 1200),
+      rounds: 2,
+    });
+  }
+  return out;
 }
 
 async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, proxy, start, deadlineAt, poolKey }) {
   const t0 = Date.now();
   const google = engine === 'google' || engine === 'google_lite' || engine === 'chrome';
+  const timing = String(process.env.GOOGLE_TIMING || '0') === '1';
+  const marks = {};
+  const mark = (name, from) => {
+    if (!timing) return;
+    marks[name] = Date.now() - from;
+  };
 
   if (google || process.env.VERCEL) await g.attachRoutes(page);
 
@@ -95,6 +135,7 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
   let navError = null;
   let navStatus = 0;
   let sorryHandler = null;
+  const navStart = Date.now();
   const sorryWatch = google
     ? new Promise((_, reject) => {
         sorryHandler = (frame) => {
@@ -120,6 +161,7 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
   } finally {
     if (sorryHandler) page.off('framenavigated', sorryHandler);
   }
+  mark('nav', navStart);
 
   if (!navError && (navStatus === 429 || navStatus === 403)) {
     const e = new Error(`Engine "${engine}" blocked the browser render: HTTP ${navStatus}`);
@@ -134,6 +176,7 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
   }
 
   if (!navError) {
+    const readyStart = Date.now();
     await page
       .waitForFunction(
         (readySel) => {
@@ -156,6 +199,7 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
       const jsWait = { brave: 1600, startpage: 900, qwant: 1600, ecosia: 1400, yandex: 1600, mojeek: 800 };
       await page.waitForTimeout(jsWait[engine] || 200);
     }
+    mark('ready', readyStart);
   }
 
   const block = await page.evaluate(detectBlock, engine).catch(() => null);
@@ -180,13 +224,22 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
   let openGoto = [];
   if (!navError) {
     for (let pass = 0; pass <= (cfg.scroll || 0); pass++) {
+      const parseStart = Date.now();
       const pack = unpackParse(await page.evaluate(cfg.parse).catch(() => []));
+      mark('parse', parseStart);
       let results = pack.results;
       if (pack.extras && !extras) extras = pack.extras;
       if (google) {
+        const inlineStart = Date.now();
+        results = await require('./googleExtract').enrichInlineDestinations(page, results);
+        mark('inline', inlineStart);
+        const resolveStart = Date.now();
         results = await resolveGotoLinks({ context, proxy, results, num, deadlineAt });
+        mark('resolve', resolveStart);
         results = g.filterResults(results);
+        const enrichStart = Date.now();
         results = await require('./googleExtract').enrichPlainUrls(page, results);
+        mark('enrich', enrichStart);
         results = gotoPool.fill(poolKey, results);
         openGoto = gotoPool.pending(results);
       }
@@ -242,6 +295,7 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
         const pack2 = unpackParse(await page.evaluate(cfg.parse).catch(() => []));
         let results = pack2.results;
         if (pack2.extras && !extras) extras = pack2.extras;
+        results = await require('./googleExtract').enrichInlineDestinations(page, results);
         results = await resolveGotoLinks({ context, proxy, results, num, deadlineAt });
         results = g.filterResults(results);
         results = await require('./googleExtract').enrichPlainUrls(page, results);
@@ -320,11 +374,18 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
       .catch(() => '');
   }
 
+  if (timing) {
+    const parts = Object.keys(marks)
+      .map((k) => `${k}=${marks[k]}ms`)
+      .join(' ');
+    console.error(`[timing] ${engine} ${parts} total=${Date.now() - t0}ms results=${clean.length}`);
+  }
+
   return { results: clean, duration_ms: Date.now() - t0, debugHtml, extras, openGoto };
 }
 
 async function runQuery(opts) {
-  const { engine, query, num = 10, start = 0, hl = 'en', gl = 'us', proxy, debug, browser, tbs, before, after, deadlineAt } = opts;
+  const { engine, query, num = 10, start = 0, hl = 'en', gl = 'us', proxy, debug, browser, tbs, before, after, deadlineAt, signal } = opts;
   const cfg = ENGINES[engine];
   if (!cfg) {
     const e = new Error(`Unknown engine "${engine}". Available: ${Object.keys(ENGINES).join(', ')}`);
@@ -337,22 +398,38 @@ async function runQuery(opts) {
   const poolKey = google ? gotoPool.queryKey({ query, hl, gl }) : '';
 
   const exec = async () =>
-    withPage({ proxy, hl, gl, google, navMs, browser }, async (page, context) =>
-      renderOnPage({
-        engine,
-        cfg: { ...cfg, url, skipHome: start > 0 },
-        page,
-        context,
-        num,
-        hl,
-        gl,
-        debug,
-        proxy,
-        start,
-        deadlineAt,
-        poolKey,
-      })
-    );
+    withPage({ proxy, hl, gl, google, navMs, browser }, async (page, context) => {
+      // A race that already has a winner closes the page of the losers: their
+      // render would keep a browser slot busy and slow the request down.
+      let onAbort = null;
+      if (signal && typeof signal.addEventListener === 'function') {
+        onAbort = () => {
+          page.close().catch(() => {});
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }
+      try {
+        return await renderOnPage({
+          engine,
+          cfg: { ...cfg, url, skipHome: start > 0 },
+          page,
+          context,
+          num,
+          hl,
+          gl,
+          debug,
+          proxy,
+          start,
+          deadlineAt,
+          poolKey,
+        });
+      } finally {
+        if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+      }
+    });
 
   if (!google) return exec();
 
@@ -365,12 +442,28 @@ async function runQuery(opts) {
   const jitter = g.jitterMs();
   if (jitter) await new Promise((r) => setTimeout(r, jitter));
 
-  const held = await lock.acquire(proxy);
+  // The tunnels of the exits are opened while the page renders: the handshake
+  // is paid in the shadow of the render, so the redirects of the first wave are
+  // answered without it.
+  if (google && String(process.env.GOTO_PREWARM || '1') !== '0') {
+    const { prewarmExits } = require('./gotoFanout');
+    prewarmExits({ primaryProxy: proxy }).catch(() => {});
+  }
+
+  // An exit renders one query at a time: a second render on the same exit
+  // gets a broader answer from Google. The request does not line up behind the
+  // other render, it asks another exit instead.
+  const held = await lock.tryAcquire(proxy, intEnv('GOOGLE_LOCK_WAIT_MS', 0));
+  if (!held) {
+    const e = new Error(`exit ${g.proxyKey(proxy)} is busy with another render`);
+    e.code = 'SKIP';
+    throw e;
+  }
   let out = null;
   try {
     out = await exec();
   } catch (err) {
-    ip.record(proxy, err && err.code ? err.code : 'ERROR');
+    if (!err || err.code !== 'SKIP') ip.record(proxy, err && err.code ? err.code : 'ERROR');
     if (err && (err.code === 'BLOCKED' || err.code === 'CIRCUIT_OPEN')) session.drop(proxy);
     throw err;
   } finally {

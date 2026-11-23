@@ -195,9 +195,9 @@ async function refreshLivePool(force) {
       state.fetched = all.length;
       state.error = null;
 
-      const checkMax = Math.min(all.length, intEnv('PROXY_CHECK_MAX', 30));
-      const want = Math.min(checkMax, intEnv('PROXY_LIVE_MIN', 8));
-      const concurrency = intEnv('PROXY_CHECK_CONCURRENCY', 8);
+      const checkMax = Math.min(all.length, intEnv('PROXY_CHECK_MAX', 275));
+      const want = Math.min(checkMax, intEnv('PROXY_LIVE_MIN', 40));
+      const concurrency = intEnv('PROXY_CHECK_CONCURRENCY', 30);
       const timeoutMs = intEnv('PROXY_CHECK_MS', 4000);
       const target = checkTarget();
       const candidates = all.slice(0, checkMax);

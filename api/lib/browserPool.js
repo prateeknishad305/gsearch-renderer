@@ -26,8 +26,9 @@ function cpuCount() {
 const IDLE_MS = intEnvZero('BROWSER_IDLE_MS', 0);
 const serverless = !!(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.AWS_EXECUTION_ENV);
 // One browser context per core is the sweet spot: more of them only makes the
-// renders slower, fewer of them leaves cores idle.
-const WORKERS = intEnv('BROWSER_WORKERS', intEnv('MAX_CONTEXTS', serverless ? 1 : Math.max(1, Math.min(4, cpuCount()))));
+// renders slower, fewer of them leaves cores idle. One context more than the
+// cores keeps the queue short while the racing renders share the CPUs.
+const WORKERS = intEnv('BROWSER_WORKERS', intEnv('MAX_CONTEXTS', serverless ? 1 : Math.max(1, Math.min(4, cpuCount() + 1))));
 const MAX_CONTEXTS = WORKERS;
 
 const cache = new Map();
@@ -45,13 +46,14 @@ function pageReuse() {
   return String(process.env.PAGE_REUSE || '0') === '1';
 }
 
-const SLOT_WAIT_MS = intEnvZero('SLOT_WAIT_MS', 8000);
+const SLOT_WAIT_MS = intEnvZero('SLOT_WAIT_MS', 15000);
 
 async function acquireSlot() {
   if (active < MAX_CONTEXTS) {
     active += 1;
     return;
   }
+  const startedAt = Date.now();
   await new Promise((resolve, reject) => {
     let settled = false;
     const waiter = () => {
@@ -73,6 +75,10 @@ async function acquireSlot() {
       : null;
     waiters.push(waiter);
   });
+  const waited = Date.now() - startedAt;
+  if (waited >= 1000 && String(process.env.GOOGLE_TIMING || '0') === '1') {
+    console.error(`[slot] waited ${waited}ms queued=${waiters.length} active=${active}`);
+  }
   active += 1;
 }
 
@@ -220,7 +226,9 @@ async function withPage(opts, fn) {
   let worker = null;
   let cancelled = false;
   try {
-    const checkoutMs = Math.max(8000, opts.navMs || SLOT_WAIT_MS || 8000);
+    // The launch of a browser is the slow part of a cold request, so the
+    // checkout gets more time than the navigation itself.
+    const checkoutMs = intEnv('BROWSER_CHECKOUT_MS', Math.max(12000, opts.navMs || 0));
     const pending = checkout(opts).then((w) => {
       if (cancelled) {
         busyPages = Math.max(0, busyPages - 1);
@@ -276,6 +284,10 @@ function browserConnected() {
   return false;
 }
 
+function pending() {
+  return active + waiters.length;
+}
+
 function stats() {
   const browsers = [];
   for (const [key, entry] of cache.entries()) {
@@ -308,10 +320,24 @@ function stats() {
 async function warm() {
   if (serverless || !reuseOn()) return false;
   try {
-    await Promise.all([
-      getBrowser({ disableHttp2: true }),
-      getBrowser({ disableHttp2: false }),
-    ]);
+    // The Google render runs on the patched Firefox, and the launch of that
+    // browser is the biggest single cost of a cold request. It is opened first
+    // and on its own: the machine has two cores, and three parallel launches
+    // starve the request that arrives while the warmup runs.
+    const jobs = [];
+    try {
+      const flavor = require('./googleLite').pickRenderBrowser();
+      if (flavor && flavor !== require('./browserFlavor').normalizeFlavor()) {
+        jobs.push({ browser: flavor, disableHttp2: true });
+      }
+    } catch {
+      /* the Google render browser stays cold */
+    }
+    jobs.push({ browser: undefined, disableHttp2: true });
+    jobs.push({ browser: undefined, disableHttp2: false });
+    for (const job of jobs) {
+      await getBrowser(job);
+    }
     return true;
   } catch (err) {
     console.error('[gsearch-renderer] chromium warm failed:', (err && err.message) || err);
@@ -346,4 +372,5 @@ module.exports = {
   browserConnected,
   acquireSlot,
   releaseSlot,
+  pending,
 };

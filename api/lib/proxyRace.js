@@ -19,7 +19,10 @@ function cpuCount() {
 }
 
 function raceWidth() {
-  const dflt = Math.max(1, Math.min(4, cpuCount()));
+  // One render more than the cores keeps every core busy while the losers of
+  // the race are cancelled. The width stays small: every entry is a full
+  // browser render and too many of them slow each other down.
+  const dflt = Math.max(1, Math.min(4, cpuCount() + 1));
   return Math.min(16, Math.max(1, intEnv('PROXY_RACE', dflt)));
 }
 

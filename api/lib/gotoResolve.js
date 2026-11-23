@@ -1,5 +1,7 @@
 'use strict';
 
+const { isCompleteCite } = require('./googleExtract');
+
 // Resolver for the encrypted Google redirect links.
 //
 // The organic links of a modern SERP point at "/goto?url=CAES..." instead of
@@ -185,8 +187,10 @@ async function resolveRedirects(results, options = {}) {
       }
       // The redirect could not be read: the display URL is lossy but better
       // than dropping the hit. The redirect link is kept, the background job
-      // can ask for it again.
-      if (r.fallbackUrl) return { ...r, url: r.fallbackUrl, gotoHref: href };
+      // can ask for it again. A display URL that is complete is the address
+      // itself, so that hit is exact already.
+      if (r.fallbackUrl && !isCompleteCite(r)) return { ...r, url: r.fallbackUrl, gotoHref: href };
+      if (r.fallbackUrl) return { ...r, url: r.fallbackUrl, gotoHref: href, resolved: true };
       // No display URL at all: the link is kept as it is, because the clear
       // text destination can still be found in the page payload. The caller
       // drops it if nothing fills it in.
@@ -195,4 +199,4 @@ async function resolveRedirects(results, options = {}) {
     .filter(Boolean);
 }
 
-module.exports = { resolveRedirects, isGoogleRel, hrefOf, challengeOf, isGoogleInternal, locationOf };
+module.exports = { resolveRedirects, isGoogleRel, hrefOf, challengeOf, isGoogleInternal, locationOf, isCompleteCite };

@@ -653,6 +653,9 @@ function pagePack() {
     const item = { title, url, snippet: snippetOf(card, h) };
     if (displayedLink) item.displayedLink = displayedLink;
     if (redirect && fallback) item.fallbackUrl = fallback;
+    // A display URL that is cut short is only the beginning of the address.
+    // A complete one is the address itself, so the hit is not lossy.
+    if (displayedLink) item.citeTruncated = /\.{3}|…/.test(displayedLink);
     const dt = dateOf(card) || dateOf(wrap) || (dateLike ? displayedRaw : '');
     if (dt) item.date = dt;
     const sl = sitelinksOf(card);
@@ -776,6 +779,12 @@ function buildTbs({ tbs, before, after } = {}) {
 // display URL whenever the title matches.
 
 const PLAIN_URL_RE = /"(https?:\/\/[^"\s]{4,400})",(?:"([^"]{0,300}?)"|null)/g;
+// The modern result page keeps the destination of every hit in its inline
+// data, right next to the title of the hit: [title, null, icon, host, [source],
+// destination]. The pairing is exact, so it replaces the encrypted redirect
+// link without asking Google for it.
+const INLINE_RESULT_RE =
+  /"((?:[^"\\]|\\.){3,250})",null,"(?:[^"\\]|\\.){0,800}","(https?:\/\/(?:[^"\\]|\\.)+)",\[[^\]]{0,400}\],"(https?:\/\/(?:[^"\\]|\\.)+)"/g;
 const NOT_TARGET_HOST =
   /(^|\.)(google|googleusercontent|googleadservices|gstatic|googleapis|schema|w3|youtube|ytimg|ggpht|blogger|blogspot|goo)\./i;
 
@@ -786,6 +795,149 @@ function titleTokens(title) {
     .replace(/[^a-z0-9]+/g, ' ')
     .split(/\s+/)
     .filter((t) => t.length > 2);
+}
+
+// The inline data of the result page is escaped as JavaScript, so the unicode
+// escapes have to be turned back into their characters.
+function decodeJsEscapes(s) {
+  return String(s || '')
+    .replace(/\\\\u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\\//g, '/')
+    .replace(/\\"/g, '"');
+}
+
+// Reads the destinations that the inline data of the result page carries
+// together with the title of the hit they belong to.
+function harvestInlineDestinations(html) {
+  const text = decodeEntities(String(html || ''));
+  const out = [];
+  const seen = new Set();
+  if (!text) return out;
+  INLINE_RESULT_RE.lastIndex = 0;
+  let m;
+  while ((m = INLINE_RESULT_RE.exec(text)) !== null) {
+    const title = decodeEntities(decodeJsEscapes(m[1])).trim();
+    const url = decodeJsEscapes(m[3]);
+    if (!title || !/^https?:\/\//i.test(url)) continue;
+    let host = '';
+    let pathname = '';
+    try {
+      const u = new URL(url);
+      host = u.hostname.toLowerCase();
+      pathname = u.pathname || '/';
+    } catch {
+      continue;
+    }
+    if (!host || NOT_TARGET_HOST.test(host)) continue;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    out.push({
+      url,
+      host,
+      pathname,
+      title,
+      tokens: titleTokens(title),
+      slugTokens: titleTokens(pathname.replace(/[-_/.]+/g, ' ')),
+    });
+  }
+  return out;
+}
+
+function normalizeTitle(title) {
+  return titleTokens(title).join(' ');
+}
+
+// The host that the result page displays for a hit.
+function citeHost(result) {
+  const fallback = String((result && result.fallbackUrl) || '');
+  if (fallback) {
+    try {
+      return new URL(fallback).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  }
+  const shown = String((result && result.displayedLink) || '');
+  const m = shown.match(/^([^\s›>]+)/);
+  if (!m) return '';
+  try {
+    const raw = /^https?:\/\//i.test(m[1]) ? m[1] : `https://${m[1]}`;
+    return new URL(raw).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+// Picks the inline destination that belongs to a hit. The match has to be
+// unambiguous: a wrong destination is worse than a truncated one.
+function matchInlineDestination(result, inline, used) {
+  const list = Array.isArray(inline) ? inline : [];
+  if (!list.length || !result) return '';
+  const rTitle = normalizeTitle(result.title);
+  if (!rTitle) return '';
+  const host = citeHost(result);
+  const rTokens = titleTokens(result.title);
+  const key = stopTokens(rTokens);
+  const scored = [];
+  for (const h of list) {
+    if (used && used.has(h.url)) continue;
+    if (host && h.host !== host) continue;
+    const hTitle = normalizeTitle(h.title);
+    let score = 0;
+    if (hTitle === rTitle) score = 1;
+    else if (hTitle.startsWith(rTitle) || rTitle.startsWith(hTitle)) score = 0.92;
+    else {
+      const hits = tokenHits(key.length ? key : rTokens, h.tokens);
+      if (hits >= 3) score = titleSimilarity(key.length ? key : rTokens, h.tokens) * 0.9;
+    }
+    if (score < 0.6) continue;
+    scored.push({ url: h.url, score });
+  }
+  if (!scored.length) return '';
+  scored.sort((a, b) => b.score - a.score);
+  if (scored.length > 1 && scored[0].score - scored[1].score < 0.08) return '';
+  return scored[0].url;
+}
+
+// The display URL of a hit is cut short, so the exact destination is longer.
+function isPrefixUrl(shorter, longer) {
+  const a = String(shorter || '');
+  const b = String(longer || '');
+  if (!a || !b || a === b) return false;
+  if (!b.startsWith(a)) return false;
+  return /[/:?&=.]/.test(a.slice(-1)) || b.length > a.length + 4;
+}
+
+// A display URL that is not cut short is the address of the hit itself, so the
+// hit is exact even when the redirect link behind it is still open.
+function isCompleteCite(result) {
+  return Boolean(result && result.fallbackUrl && result.citeTruncated === false);
+}
+
+// Replaces the encrypted redirect links with the destinations that the inline
+// data of the result page already carries.
+function applyInlineDestinations(results, inline) {
+  const list = Array.isArray(results) ? results : [];
+  if (!list.length || !Array.isArray(inline) || !inline.length) return list;
+  const used = new Set();
+  return list.map((r) => {
+    if (!r) return r;
+    const current = String(r.url || '');
+    const hit = matchInlineDestination(r, inline, used);
+    if (!hit) return r;
+    if (current === hit) return r;
+    // Only a lossy URL is replaced: a redirect link or a display URL that is
+    // the beginning of the exact destination.
+    const lossy =
+      !/^https?:\/\//i.test(current) ||
+      (current === r.fallbackUrl && !isCompleteCite(r)) ||
+      isPrefixUrl(current, hit);
+    if (!lossy) return r;
+    used.add(hit);
+    const { gotoHref, ...rest } = r;
+    return { ...rest, url: hit, resolved: true, plainUrl: true };
+  });
 }
 
 function stopTokens(tokens) {
@@ -933,7 +1085,7 @@ function applyPlainUrls(results, harvested) {
   return list.map((r) => {
     if (!r) return r;
     const current = String(r.url || '');
-    const lossy = !/^https?:\/\//i.test(current) || current === r.fallbackUrl;
+    const lossy = !/^https?:\/\//i.test(current) || (current === r.fallbackUrl && !isCompleteCite(r));
     if (!lossy) return r;
     const hit = matchPlainUrl(r, harvested, used);
     if (!hit) return r;
@@ -942,20 +1094,112 @@ function applyPlainUrls(results, harvested) {
   });
 }
 
-// Reads the page payload once and fills the lossy URLs of the results.
-async function enrichPlainUrls(page, results) {
-  const list = Array.isArray(results) ? results : [];
-  if (!list.length || !page) return list;
-  const lossy = list.some(
-    (r) => r && (!/^https?:\/\//i.test(String(r.url || '')) || r.url === r.fallbackUrl)
-  );
-  if (!lossy) return list;
+// The page payload is read once per render, both enrichment steps work on it.
+const htmlCache = new WeakMap();
+const HTML_CACHE_MS = 5000;
+
+async function pageHtml(page) {
+  if (!page) return '';
+  const hit = htmlCache.get(page);
+  if (hit && Date.now() - hit.at < HTML_CACHE_MS) return hit.html;
   let html = '';
   try {
     html = await page.content();
   } catch {
     html = '';
   }
+  if (html) htmlCache.set(page, { html, at: Date.now() });
+  return html;
+}
+
+// The inline data is read inside the page: the payload of a result page is
+// half a megabyte, and the transport of it costs more than the search itself.
+const INLINE_HARVEST_IN_PAGE = () => {
+  const re =
+    /"((?:[^"\\]|\\.){3,250})",null,"(?:[^"\\]|\\.){0,800}","(https?:\/\/(?:[^"\\]|\\.)+)",\[[^\]]{0,400}\],"(https?:\/\/(?:[^"\\]|\\.)+)"/g;
+  const decode = (s) =>
+    String(s || '')
+      .replace(/\\\\u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/\\u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/\\\//g, '/')
+      .replace(/\\"/g, '"');
+  const text = document.documentElement ? document.documentElement.innerHTML : '';
+  const out = [];
+  const seen = new Set();
+  if (!text) return out;
+  re.lastIndex = 0;
+  let m;
+  while ((m = re.exec(text)) !== null && out.length < 80) {
+    const title = decode(m[1]).trim();
+    const url = decode(m[3]);
+    if (!title || !/^https?:\/\//i.test(url)) continue;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    out.push({ title, url });
+  }
+  return out;
+};
+
+// Fills the lossy URLs of the results with the destinations that the inline
+// data of the result page carries.
+async function enrichInlineDestinations(page, results) {
+  const list = Array.isArray(results) ? results : [];
+  if (!list.length || !page) return list;
+  const lossy = list.some(
+    (r) => r && (!/^https?:\/\//i.test(String(r.url || '')) || (r.url === r.fallbackUrl && !isCompleteCite(r)))
+  );
+  if (!lossy) return list;
+  let raw = [];
+  try {
+    raw = await page.evaluate(INLINE_HARVEST_IN_PAGE);
+  } catch {
+    raw = [];
+  }
+  let inline = [];
+  if (Array.isArray(raw) && raw.length) {
+    inline = raw
+      .map((h) => {
+        const title = decodeEntities(String(h.title || '')).trim();
+        const url = String(h.url || '');
+        if (!title || !/^https?:\/\//i.test(url)) return null;
+        let host = '';
+        let pathname = '';
+        try {
+          const u = new URL(url);
+          host = u.hostname.toLowerCase();
+          pathname = u.pathname || '/';
+        } catch {
+          return null;
+        }
+        if (!host || NOT_TARGET_HOST.test(host)) return null;
+        return {
+          url,
+          host,
+          pathname,
+          title,
+          tokens: titleTokens(title),
+          slugTokens: titleTokens(pathname.replace(/[-_/.]+/g, ' ')),
+        };
+      })
+      .filter(Boolean);
+  }
+  if (!inline.length) {
+    const html = await pageHtml(page);
+    if (!html) return list;
+    inline = harvestInlineDestinations(html);
+  }
+  return applyInlineDestinations(list, inline);
+}
+
+// Reads the page payload once and fills the lossy URLs of the results.
+async function enrichPlainUrls(page, results) {
+  const list = Array.isArray(results) ? results : [];
+  if (!list.length || !page) return list;
+  const lossy = list.some(
+    (r) => r && (!/^https?:\/\//i.test(String(r.url || '')) || (r.url === r.fallbackUrl && !isCompleteCite(r)))
+  );
+  if (!lossy) return list;
+  const html = await pageHtml(page);
   if (!html) return list;
   return applyPlainUrls(list, harvestPlainUrls(html));
 }
@@ -976,5 +1220,10 @@ module.exports = {
   harvestPlainUrls,
   applyPlainUrls,
   enrichPlainUrls,
+  harvestInlineDestinations,
+  applyInlineDestinations,
+  enrichInlineDestinations,
   titleTokens,
+  isCompleteCite,
+  isPrefixUrl,
 };
