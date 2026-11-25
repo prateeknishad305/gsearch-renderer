@@ -868,6 +868,33 @@ behind the JavaScript gate and therefore keep working from a datacenter IP:
 
 The Custom Search JSON API returns neither.
 
+### When Google blocks the request
+
+Google does not answer a blocked request with an error: it answers with a
+page, and every kind of page needs a different way out. Treating them all as
+"blocked" is what makes a blocked request slow.
+
+| What Google answered | What the renderer does |
+|----------------------|------------------------|
+| the JavaScript gate (`/httpservice/retry/enablejs`) | a browser passes it, so the request is rendered instead of fetched over plain HTTP |
+| the consent wall | the `CONSENT` cookie travels with every plain-HTTP request, not only with the browser |
+| a captcha | the exit is not used again for a while (`EXIT_BLOCK_TTL_MS`, 20 minutes) and the request continues on another exit |
+| the "unusual traffic" page (`/sorry/`) | the same: the exit cools down, the request continues elsewhere |
+| an interstitial of unknown kind | the exit is tried after the clean ones |
+
+A captcha is not solved here, and the renderer does not pretend otherwise. What
+it guarantees is that a challenge costs one exit and one cooldown instead of
+the whole request budget, and that the answer says what happened:
+
+```json
+{
+  "success": false,
+  "code": "ENGINE_UNAVAILABLE",
+  "block": { "kind": "captcha", "reason": "challenge" },
+  "error": "Google answered with a captcha instead of a result page. No results were returned."
+}
+```
+
 ### Optional: official Custom Search JSON API (most reliable)
 
 For guaranteed, quota-based Google (no proxies, no browser), use the official Custom

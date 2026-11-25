@@ -128,6 +128,10 @@ function liteHeaders(geo, extra) {
       'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
     'accept-language': (geo && geo.acceptLanguage) || 'en-US,en;q=0.9',
     'accept-encoding': 'gzip, deflate, br',
+    // The consent cookie is what gets a plain-HTTP request past the consent
+    // wall, so it travels with every request instead of only with the
+    // browser render.
+    cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+100; SOCS=CAI',
     'upgrade-insecure-requests': '1',
     'sec-ch-ua': CH_UA,
     'sec-ch-ua-mobile': '?0',
@@ -148,19 +152,15 @@ function liteHeaders(geo, extra) {
 
 // True when the response is a Google interstitial (JS gate, sorry page,
 // captcha, consent wall) rather than a result page.
+// The kind of block Google answered with, or null when the page is a result
+// page. The kind decides the way out: a JavaScript gate is passed by the
+// browser, a captcha or an abuse page means this exit has to cool down.
+function googleBlockKind(html, finalUrl) {
+  return require('./googleBlock').classifyGoogleBlock(html, finalUrl);
+}
+
 function isGoogleBlocked(html, finalUrl) {
-  const raw = String(html || '');
-  const low = raw.toLowerCase();
-  const url = String(finalUrl || '');
-  if (/\/sorry\/|\/recaptcha\/|\/consent\?/i.test(url)) return true;
-  if (/\/sorry\/|\/recaptcha\/|id="captcha"|g-recaptcha/i.test(raw)) return true;
-  if (JS_GATE.test(raw)) return true;
-  if (/<title>\s*enable javascript to use search\s*<\/title>/i.test(raw)) return true;
-  if (/unusual traffic|our systems have detected|to continue, please type the characters/i.test(low)) return true;
-  // A consent wall is a distinct page from the SERP. Real result pages carry
-  // <h3>/<cite> markers, so those win over a stray "consent" mention.
-  if (!/<h3/i.test(raw) && /consent\.google\.com|before you continue to google/i.test(raw)) return true;
-  return false;
+  return !!googleBlockKind(html, finalUrl);
 }
 
 // True when the payload actually carries organic results. Used to tell "we
@@ -174,9 +174,15 @@ function looksLikeSerp(html) {
   return h3 >= 2 || urlq >= 1 || cite >= 1;
 }
 
-function blockedError(message) {
+function blockedError(message, block) {
   const e = new Error(message || 'google blocked');
   e.code = 'BLOCKED';
+  if (block) {
+    e.blockKind = block.kind;
+    e.blockReason = block.reason;
+    e.rotate = require('./googleBlock').shouldRotate(block);
+    e.needsBrowser = require('./googleBlock').needsBrowser(block);
+  }
   return e;
 }
 
@@ -420,7 +426,7 @@ function classifyFailure(proxy, err) {
 }
 
 // One exit, one attempt. Resolves with the HTML of a usable SERP.
-async function attemptExit(url, proxy, headers, timeoutMs) {
+async function attemptExit(url, proxy, headers, timeoutMs, onBlock) {
   let res;
   try {
     res = await fetchViaTunnel(url, proxy, headers, timeoutMs);
@@ -446,11 +452,14 @@ async function attemptExit(url, proxy, headers, timeoutMs) {
   if (res.status < 200 || res.status >= 300) {
     throw new Error(`exit answered with status ${res.status}`);
   }
-  if (isGoogleBlocked(res.html, res.finalUrl)) {
-    // The exit tunnels fine, Google just served it an interstitial. Remember
-    // that so it is tried after the clean exits instead of first.
-    exitState.note(proxy, 'gated');
-    throw blockedError('exit returned an interstitial');
+  const block = googleBlockKind(res.html, res.finalUrl);
+  if (block) {
+    // The exit tunnels fine, Google just served it something else. Remember
+    // that so it is tried after the clean exits instead of first, and let a
+    // captcha or an abuse page cool the exit down completely.
+    const { shouldRotate } = require('./googleBlock');
+    exitState.note(proxy, shouldRotate(block) ? block.kind : 'gated');
+    throw blockedError(`exit returned ${block.kind}`, block);
   }
   if (!looksLikeSerp(res.html)) {
     exitState.note(proxy, 'gated');
@@ -461,10 +470,10 @@ async function attemptExit(url, proxy, headers, timeoutMs) {
 }
 
 // Races exits and resolves with the first usable SERP.
-function raceExits(url, headers, proxies, timeoutMs) {
+function raceExits(url, headers, proxies, timeoutMs, onBlock) {
   const usable = exitState.sortByReliability((proxies || []).filter((p) => exitState.canUse(p)));
   if (!usable.length) return Promise.reject(new Error('no usable exits'));
-  const tasks = usable.map((proxy) => () => attemptExit(url, proxy, headers, timeoutMs));
+  const tasks = usable.map((proxy) => () => attemptExit(url, proxy, headers, timeoutMs, onBlock));
   return firstGood(tasks);
 }
 
@@ -513,8 +522,12 @@ async function fetchViaChrome(url, proxies, timeoutMs, budgetMs) {
   const render = async (proxy, checkoutMs, signal) => {
     const r = await chromeFetch.fetchHtml(url, { proxy, timeoutMs: timeout, checkoutMs, signal, engine: 'google' });
     const html = r && r.html;
-    if (!html || isGoogleBlocked(html, r.finalUrl)) {
-      throw blockedError('chromium returned an interstitial');
+    if (!html) {
+      throw blockedError('chromium returned an empty page');
+    }
+    const block = googleBlockKind(html, r.finalUrl);
+    if (block) {
+      throw blockedError(`chromium returned ${block.kind}`, block);
     }
     if (r.extras && !/<!--gsearch-extras:/.test(html)) {
       const { extrasComment } = require('./googleExtract');
@@ -645,11 +658,15 @@ async function fetchGoogleLite({
   const directAttempt = async () => {
     const r = await fetchDirect(url, headers, httpTimeout);
     if (r.status < 200 || r.status >= 300) throw new Error(`direct answered with status ${r.status}`);
-    if (isGoogleBlocked(r.html, r.finalUrl)) throw blockedError('direct returned an interstitial');
+    const block = googleBlockKind(r.html, r.finalUrl);
+    if (block) throw blockedError(`direct returned ${block.kind}`, block);
     if (!looksLikeSerp(r.html)) throw blockedError('direct returned no organic results');
     return { html: r.html, transport: 'direct', proxy: null };
   };
-  const exitsAttempt = () => raceExits(url, headers, proxies, httpTimeout);
+  const exitsAttempt = () => raceExits(url, headers, proxies, httpTimeout, (html, finalUrl) => {
+    const block = googleBlockKind(html, finalUrl);
+    if (block) throw blockedError(`exit returned ${block.kind}`, block);
+  });
   const chromeAttempt = () => fetchViaChrome(url, proxies, timeoutMs, budgetMs);
 
   let attempts;

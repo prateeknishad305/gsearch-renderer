@@ -289,6 +289,7 @@ async function raceDorkEngines(engines, ctx) {
             duration_ms: Date.now() - startedAt,
             raced: true,
             filtered_out: !!(err && err.filteredOut),
+            ...(err && err.blockKind ? { block_kind: err.blockKind } : {}),
           });
           pending -= 1;
           if (pending === 0) {
@@ -355,6 +356,11 @@ function publicCode(code) {
 
 function publicMessage(engine, err) {
   const code = err && err.code;
+  // A block is not an unreachable engine: say what Google answered with.
+  if (err && err.blockKind) {
+    const described = require('./lib/googleBlock').describe({ kind: err.blockKind, reason: err.blockReason });
+    return `${described}. No results were returned.`;
+  }
   if (UNAVAILABLE_CODES.has(code) || code === 'LITE_EMPTY') {
     return `Engine "${engine}" could not be reached from this network. No results were returned.`;
   }
@@ -1348,6 +1354,10 @@ async function handleSearch(req, res) {
     query: q,
     success: false,
     code: filteredCode,
+    // What Google answered with, when the answer was a block.
+    ...(lastErr && lastErr.blockKind
+      ? { block: { kind: lastErr.blockKind, reason: lastErr.blockReason || null } }
+      : {}),
     error: dorkFilteredOut
       ? `Search returned results, but none matched the ${dorkFilterLabel(dorkInfo)} filter for "${q}".${obstacleNote}`
       : `${publicMessage(requested, lastErr)}${obstacleNote}`,
