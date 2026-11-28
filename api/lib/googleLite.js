@@ -72,16 +72,26 @@ function cpuCount() {
 
 // Builds a geo-correct Google lite URL. Mirrors google.buildSearchUrl so the
 // plain-HTTP path and the Chromium path target exactly the same SERP.
-function buildLiteUrl({ q, num = 10, start = 0, hl, gl, tbs, before, after, proxy } = {}) {
+// Builds a geo-correct Google lite URL. Mirrors google.buildSearchUrl so the
+// plain-HTTP path and the Chromium path target exactly the same SERP.
+//
+// `classic` adds gbv=2, Google's basic-HTML surface. That surface is much
+// cheaper to fetch and parse, but it does not honour the classic search
+// operators: a `site:` dork comes back as an unrestricted SERP. Dork queries
+// therefore ask for the modern surface instead.
+function buildLiteUrl({ q, num = 10, start = 0, hl, gl, tbs, before, after, proxy, classic = true } = {}) {
   const geo = g.resolveGeo({ gl, hl, proxy });
   let query = g.normalizeQuery(q);
   const p = new URLSearchParams();
   p.set('hl', geo.hl);
   p.set('gl', geo.gl);
   p.set('start', String(Math.max(0, Number(start) || 0)));
-  // gbv=2 is Google's basic-HTML surface: it is a much smaller page, it does
-  // not need JavaScript to contain the results, and it is far cheaper to parse.
-  p.set('gbv', '2');
+  if (classic) {
+    // gbv=2 is Google's basic-HTML surface: it is a much smaller page, it
+    // does not need JavaScript to contain the results, and it is far cheaper
+    // to parse.
+    p.set('gbv', '2');
+  }
   const n = Math.min(10, Math.max(1, Number(num) || 10));
   // Google ignores num=10 and the parameter itself is a fingerprint, so it is
   // only sent when it actually changes the page size.
@@ -126,7 +136,9 @@ function geoFromUrl(url) {
     const hl = u.searchParams.get('hl') || 'en';
     const gl = u.searchParams.get('gl') || 'us';
     const { ACCEPT } = require('./google');
-    return { hl, gl, acceptLanguage: ACCEPT[hl] || ACCEPT.en };
+    // A missing entry must not swallow the locale itself.
+    const acceptLanguage = (ACCEPT && (ACCEPT[hl] || ACCEPT[hl.slice(0, 2)] || ACCEPT.en)) || 'en-US,en;q=0.9';
+    return { hl, gl, acceptLanguage };
   } catch {
     return { hl: 'en', gl: 'us', acceptLanguage: 'en-US,en;q=0.9' };
   }
@@ -139,6 +151,10 @@ function liteHeaders(geo, extra) {
       'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
     'accept-language': (geo && geo.acceptLanguage) || 'en-US,en;q=0.9',
     'accept-encoding': 'gzip, deflate, br',
+    // The consent cookie is what gets a plain-HTTP request past the consent
+    // wall, so it travels with every request instead of only with the
+    // browser render.
+    cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+100; SOCS=CAI',
     'upgrade-insecure-requests': '1',
     'sec-ch-ua': CH_UA,
     'sec-ch-ua-mobile': '?0',
@@ -159,19 +175,15 @@ function liteHeaders(geo, extra) {
 
 // True when the response is a Google interstitial (JS gate, sorry page,
 // captcha, consent wall) rather than a result page.
+// The kind of block Google answered with, or null when the page is a result
+// page. The kind decides the way out: a JavaScript gate is passed by the
+// browser, a captcha or an abuse page means this exit has to cool down.
+function googleBlockKind(html, finalUrl) {
+  return require('./googleBlock').classifyGoogleBlock(html, finalUrl);
+}
+
 function isGoogleBlocked(html, finalUrl) {
-  const raw = String(html || '');
-  const low = raw.toLowerCase();
-  const url = String(finalUrl || '');
-  if (/\/sorry\/|\/recaptcha\/|\/consent\?/i.test(url)) return true;
-  if (/\/sorry\/|\/recaptcha\/|id="captcha"|g-recaptcha/i.test(raw)) return true;
-  if (JS_GATE.test(raw)) return true;
-  if (/<title>\s*enable javascript to use search\s*<\/title>/i.test(raw)) return true;
-  if (/unusual traffic|our systems have detected|to continue, please type the characters/i.test(low)) return true;
-  // A consent wall is a distinct page from the SERP. Real result pages carry
-  // <h3>/<cite> markers, so those win over a stray "consent" mention.
-  if (!/<h3/i.test(raw) && /consent\.google\.com|before you continue to google/i.test(raw)) return true;
-  return false;
+  return !!googleBlockKind(html, finalUrl);
 }
 
 // True when the payload actually carries organic results. Used to tell "we
@@ -185,9 +197,15 @@ function looksLikeSerp(html) {
   return h3 >= 2 || urlq >= 1 || cite >= 1;
 }
 
-function blockedError(message) {
+function blockedError(message, block) {
   const e = new Error(message || 'google blocked');
   e.code = 'BLOCKED';
+  if (block) {
+    e.blockKind = block.kind;
+    e.blockReason = block.reason;
+    e.rotate = require('./googleBlock').shouldRotate(block);
+    e.needsBrowser = require('./googleBlock').needsBrowser(block);
+  }
   return e;
 }
 
@@ -474,11 +492,14 @@ async function attemptExit(url, proxy, headers, timeoutMs) {
   if (res.status < 200 || res.status >= 300) {
     throw new Error(`exit answered with status ${res.status}`);
   }
-  if (isGoogleBlocked(res.html, res.finalUrl)) {
-    // The exit tunnels fine, Google just served it an interstitial. Remember
-    // that so it is tried after the clean exits instead of first.
-    exitState.note(proxy, 'gated');
-    throw blockedError('exit returned an interstitial');
+  const block = googleBlockKind(res.html, res.finalUrl);
+  if (block) {
+    // The exit tunnels fine, Google just served it something else. Remember
+    // that so it is tried after the clean exits instead of first, and let a
+    // captcha or an abuse page cool the exit down completely.
+    const { shouldRotate } = require('./googleBlock');
+    exitState.note(proxy, shouldRotate(block) ? block.kind : 'gated');
+    throw blockedError(`exit returned ${block.kind}`, block);
   }
   if (!looksLikeSerp(res.html)) {
     exitState.note(proxy, 'gated');
@@ -556,9 +577,18 @@ async function fetchViaChrome(url, proxies, timeoutMs, options = {}) {
     e.code = 'SKIP';
     throw e;
   }
-  const timeout = Math.max(12000, timeoutMs || 0, intEnv('CHROME_FETCH_MS', 12000));
+  // The ceiling of a single render: the caller's timeout and the environment
+  // knob. A Google render is slow, so it keeps a floor of its own.
+  const ceiling = Math.max(12000, timeoutMs || 0, intEnv('CHROME_FETCH_MS', 12000));
+  // The request budget is the hard limit: a render that outlives it eats the
+  // budget the fallback engines need. The dork path hands in a short slice on
+  // purpose, so bing and duckduckgo still get their turn.
+  const budgetMs = Number.isFinite(options.budgetMs) ? Math.max(0, options.budgetMs) : Infinity;
   const deadlineLeft = options.deadlineAt ? options.deadlineAt - Date.now() : Infinity;
-  const renderTimeout = Number.isFinite(deadlineLeft) ? Math.max(8000, Math.min(timeout, deadlineLeft)) : timeout;
+  const timeout = Math.max(1500, Math.min(ceiling, budgetMs, deadlineLeft));
+  // The launch of the browser is the slow part of a cold render, so the
+  // checkout gets its own slice of the same allowance.
+  const checkoutMs = Math.max(1000, Math.min(timeout, budgetMs));
   const list = (proxies || []).filter(Boolean).filter((p) => exitState.canUse(p));
   const workers = Math.max(1, Math.min(6, intEnv('CHROME_FETCH_WORKERS', Math.max(1, Math.min(3, cpuCount())))));
   const maxChunks = Math.max(1, intEnv('LITE_CHROME_CHUNKS', 3));
@@ -571,17 +601,25 @@ async function fetchViaChrome(url, proxies, timeoutMs, options = {}) {
     chunks.push(ordered.slice(i, i + workers));
   }
   if (!chunks.length) chunks.push([null]);
-  const render = async (proxy) => {
+  const render = async (proxy, signal) => {
     const r = await chromeFetch.fetchHtml(url, {
       proxy,
-      timeoutMs: renderTimeout,
+      timeoutMs: timeout,
+      checkoutMs,
+      signal,
       engine: 'google',
       browser: flavor,
       deadlineAt: options.deadlineAt,
     });
     const html = r && r.html;
-    if (!html || isGoogleBlocked(html, r.finalUrl)) {
-      throw blockedError('browser returned an interstitial');
+    if (!html) {
+      throw blockedError('browser returned an empty page');
+    }
+    // The kind of the block decides the way out, so it travels with the error:
+    // a JavaScript gate wants the browser, a challenge wants another exit.
+    const block = googleBlockKind(html, r.finalUrl);
+    if (block) {
+      throw blockedError(`browser returned ${block.kind}`, block);
     }
     if (!looksLikeSerp(html)) {
       throw blockedError('browser returned no organic results');
@@ -610,11 +648,14 @@ async function fetchViaChrome(url, proxies, timeoutMs, options = {}) {
   let lastErr = null;
   for (const chunk of chunks) {
     try {
-      return await firstOk(chunk.map((proxy) => () => render(proxy)));
+      return await firstOk(chunk.map((proxy) => (signal) => render(proxy, signal)));
     } catch (err) {
       lastErr = err;
       for (const p of chunk) {
-        if (p) exitState.note(p, 'gated');
+        if (!p) continue;
+        // A challenge or an abuse page means this exit has to cool down; any
+        // other block only means it was gated, and a gated exit stays usable.
+        exitState.note(p, err && err.rotate && err.blockKind ? err.blockKind : 'gated');
       }
     }
   }
@@ -626,10 +667,56 @@ async function fetchViaChrome(url, proxies, timeoutMs, options = {}) {
 // before the browser fallback. Unless a residential exit is present, go
 // straight to the browser. LITE_GOOGLE_HTTP=1 forces the HTTP path,
 // LITE_GOOGLE_HTTP=0 forces the browser.
-function httpIsUseful(proxies) {
+//
+// A dork can use the plain-HTTP path too: the operator is sent as Google's
+// advanced-search parameter instead of inside the query string, and the
+// caller checks every hit against the operator, so a surface that ignores it
+// is detected and escalated to the modern one.
+// Every exit is a datacenter IP: Google serves those a degraded SERP without
+// operator support, so a dork cannot be answered through them.
+function exitsAreDatacenter(proxies) {
+  const list = (proxies || []).filter(Boolean);
+  if (!list.length) return false;
+  try {
+    const { partitionPool } = require('./proxyPool');
+    const { residential, unknown, datacenter } = partitionPool(list);
+    return residential.length === 0 && unknown.length === 0 && datacenter.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// Every exit answered with an interstitial before, so another render through
+// them is very unlikely to be different.
+function exitsAreGated(proxies) {
+  const list = (proxies || []).filter(Boolean);
+  if (!list.length) return false;
+  return list.every((p) => {
+    const s = exitState.get(p);
+    return !!s && (s.kind === 'gated' || s.kind === 'dead');
+  });
+}
+
+// The reason a Google dork cannot be satisfied, in words the caller can act
+// on. Empty when there is nothing specific to say.
+function dorkObstacle(proxies) {
+  if (exitsAreGated(proxies)) {
+    return 'every proxy exit answered Google with an interstitial, so the site: constraint could not be checked there';
+  }
+  if (exitsAreDatacenter(proxies)) {
+    return 'every proxy exit is a datacenter IP, and Google serves those a degraded SERP without operator support';
+  }
+  return '';
+}
+
+function httpIsUseful(proxies, dork) {
   const mode = String(process.env.LITE_GOOGLE_HTTP || 'auto').toLowerCase();
-  if (mode === '1') return true;
   if (mode === '0') return false;
+  // A dork is worth a plain-HTTP round: the operator travels as Google's
+  // advanced-search parameter (as_sitesearch/as_filetype), which the cheap
+  // surface can honour. When it does not, the caller notices that every hit
+  // is off target and escalates to the modern surface.
+  if (mode === '1') return true;
   try {
     const { partitionPool } = require('./proxyPool');
     return partitionPool(proxies || []).residential.length > 0;
@@ -662,6 +749,7 @@ async function fetchGoogleLite({
   allowChrome = true,
   proxyless = false,
   prefer = null,
+  dork = false,
   browser = null,
   deadlineAt = 0,
 } = {}) {
@@ -670,16 +758,38 @@ async function fetchGoogleLite({
   if (proxyless) proxies = [];
   const headers = liteHeaders(geo);
   const errors = [];
+  // Clamp every transport to what is left of the request budget. Without a
+  // deadline there is no budget to clamp against, and Infinity is the only
+  // value that says so: a zero here would read as "no time left" and would
+  // cut every render down to its floor.
+  let budgetMs = deadlineAt ? Math.max(0, deadlineAt - Date.now()) : Infinity;
+  // A dork must leave room for the operator-capable engines further down the
+  // chain: a browser render that uses the whole budget leaves nothing for
+  // bing/duckduckgo, which are the engines that honour site: without a
+  // browser.
+  if (dork) {
+    // A render through exits that already answered with an interstitial is
+    // very unlikely to be different, so it gets a short slice instead of
+    // taking the budget away from the engines that can answer.
+    const gated = exitsAreGated(proxies);
+    const cap = Math.max(
+      2000,
+      gated ? intEnv('LITE_DORK_GATED_MS', 3500) : intEnv('LITE_DORK_CHROME_MS', 6000),
+    );
+    budgetMs = Math.min(budgetMs, cap);
+  }
+  const httpTimeout = Number.isFinite(budgetMs) ? Math.max(800, Math.min(timeoutMs, budgetMs)) : timeoutMs;
 
   const directAttempt = async () => {
-    const r = await fetchDirect(url, headers, timeoutMs);
+    const r = await fetchDirect(url, headers, httpTimeout);
     if (r.status < 200 || r.status >= 300) throw new Error(`direct answered with status ${r.status}`);
-    if (isGoogleBlocked(r.html, r.finalUrl)) throw blockedError('direct returned an interstitial');
+    const block = googleBlockKind(r.html, r.finalUrl);
+    if (block) throw blockedError(`direct returned ${block.kind}`, block);
     if (!looksLikeSerp(r.html)) throw blockedError('direct returned no organic results');
     return { html: r.html, transport: 'direct', proxy: null };
   };
-  const exitsAttempt = () => raceExits(url, headers, proxies, timeoutMs);
-  const chromeAttempt = () => fetchViaChrome(url, proxies, timeoutMs, { browser, deadlineAt });
+  const exitsAttempt = () => raceExits(url, headers, proxies, httpTimeout);
+  const chromeAttempt = () => fetchViaChrome(url, proxies, timeoutMs, { browser, deadlineAt, budgetMs });
 
   let attempts;
   if (proxyless) {
@@ -690,13 +800,13 @@ async function fetchGoogleLite({
     const httpAllowed = String(process.env.LITE_GOOGLE_HTTP || '') !== '0';
     attempts = allowDirect && httpAllowed ? [directAttempt] : [chromeAttempt];
   } else if (prefer === 'chrome') {
-    attempts = [chromeAttempt];
+    attempts = allowChrome ? [chromeAttempt] : [];
   } else if (prefer === 'proxy') {
     attempts = [exitsAttempt].concat(allowDirect ? [directAttempt] : []);
-  } else if (!httpIsUseful(proxies)) {
-    // No residential exit: plain HTTP cannot work, so do not spend a race on
-    // it. Go to the browser straight away.
-    attempts = [chromeAttempt];
+  } else if (!httpIsUseful(proxies, dork)) {
+    // No residential exit: plain HTTP gets an interstitial from Google, so do
+    // not spend a race on it. Go to the browser straight away.
+    attempts = allowChrome ? [chromeAttempt] : [];
   } else {
     attempts = (allowDirect ? [directAttempt] : []).concat([exitsAttempt]);
   }
@@ -731,10 +841,13 @@ async function fetchGoogleLite({
 module.exports = {
   buildLiteUrl,
   geoFromUrl,
+  httpIsUseful,
+  dorkObstacle,
+  exitsAreDatacenter,
+  exitsAreGated,
   liteHeaders,
   isGoogleBlocked,
   looksLikeSerp,
-  httpIsUseful,
   fetchGoogleLite,
   fetchViaTunnel,
   fetchViaPlainProxy,
