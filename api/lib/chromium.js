@@ -31,6 +31,15 @@ const SYSTEM_CANDIDATES = [
   'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
 ];
 
+// Termux keeps its packages under its own prefix, so the Android build has
+// no /usr/bin/chromium.  The prefix is only known at runtime, so it is read
+// from the environment rather than baked in.
+function termuxChromium() {
+  const prefix = String(process.env.PREFIX || '').trim();
+  if (!prefix) return null;
+  return existingPath(`${prefix}/bin/chromium`);
+}
+
 let chromiumMod = null;
 let cachedLaunch = null;
 
@@ -54,6 +63,21 @@ function extraArgs() {
     .split(/\s+/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+// Termux runs Chromium without the Linux namespaces it expects, so the
+// process model has to be flattened there.  It is detected from the
+// environment rather than from the platform, because the same image is also
+// used on Linux hosts where the default process model is the right one.
+function isTermux() {
+  const prefix = String(process.env.PREFIX || '').trim();
+  if (!prefix) return false;
+  return prefix.includes('com.termux') || fs.existsSync('/data/data/com.termux');
+}
+
+function termuxArgs() {
+  if (!isTermux()) return [];
+  return ['--single-process', '--no-zygote'];
 }
 
 function isServerless() {
@@ -100,7 +124,7 @@ function findSystemChromium() {
     const hit = existingPath(candidate);
     if (hit) return hit;
   }
-  return null;
+  return termuxChromium();
 }
 
 function detectPlatform() {
@@ -108,6 +132,7 @@ function detectPlatform() {
   if (process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_SERVICE_ID) return 'railway';
   if (process.env.RENDER) return 'render';
   if (process.env.FLY_APP_NAME) return 'fly';
+  if (isTermux()) return 'termux';
   if (fs.existsSync('/.dockerenv')) return 'docker';
   return 'local';
 }
@@ -152,7 +177,7 @@ async function resolveLaunch() {
     cachedLaunch = {
       source: 'system',
       executablePath: systemPath,
-      args: mergeArgs(SYSTEM_ARGS, [...(isServerless() ? SERVERLESS_ARGS : []), ...extraArgs()]),
+      args: mergeArgs(SYSTEM_ARGS, [...termuxArgs(), ...(isServerless() ? SERVERLESS_ARGS : []), ...extraArgs()]),
       platform: detectPlatform(),
     };
     return cachedLaunch;
@@ -196,6 +221,7 @@ module.exports = {
   detectPlatform,
   chooseSource,
   isServerless,
+  isTermux,
   mergeArgs,
   resetLaunchCache,
   SYSTEM_ARGS,
