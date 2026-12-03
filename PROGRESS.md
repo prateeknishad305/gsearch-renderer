@@ -327,3 +327,26 @@ Termux keeps its packages under its own prefix, so the Android build has no
 Touched modules: `api/lib/chromium.js`, `scripts/termux.sh`.
 
 Touched endpoints: `GET /api/health` (`runtime.platform`).
+
+### An exit that is known to be gated is not a plain-HTTP exit
+
+An exit that answered with Google's JS shell is remembered as gated, but the
+renderer still counted it as a residential exit when it chose the transport
+ladder. Every request then paid for a plain-HTTP race that could not work
+before the browser was reached.
+
+`httpIsUseful` now ignores exits that are already known to be gated, and a
+request that pinned the proxy transport no longer keeps the pin when the exit
+behind it turned out to be gated. The browser goes first in that case, and
+the exit is not raced again for a result it has already refused.
+
+`exitState.isGated` is the new reader for that state.
+
+### Verified
+
+- `npm test` — **246 passed**;
+- `node --test test/googleLite.test.js` — 19/19 pass;
+- live: with one gated exit in the pool, the new renderer spends no plain-HTTP
+  race on it, the old one does.
+
+Touched modules: `api/lib/exitState.js`, `api/lib/googleLite.js`.

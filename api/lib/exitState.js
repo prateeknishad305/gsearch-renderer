@@ -77,6 +77,13 @@ function isDead(proxy) {
   return !!s && s.kind === 'dead';
 }
 
+// A gated exit still works, but Google answers it with the JS shell instead
+// of results, so a caller that can choose a transport should not pick it.
+function isGated(proxy) {
+  const s = get(proxy);
+  return !!s && s.kind === 'gated';
+}
+
 function snapshot() {
   const out = {};
   for (const [k, v] of states.entries()) out[k] = { kind: v.kind, age_ms: Date.now() - v.at };
@@ -93,6 +100,7 @@ module.exports = {
   canUse,
   isTunnel,
   isDead,
+  isGated,
   sortByReliability,
   snapshot,
   reset,
