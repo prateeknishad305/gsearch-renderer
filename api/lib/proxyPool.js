@@ -234,8 +234,30 @@ function proxyParts(proxy) {
   }
 }
 
+// A feed that knows what its exits are can say so: the fetcher verifies an
+// endpoint and looks up the address it exits from, so it can tell a
+// residential line from a datacenter one even when the name of the proxy
+// says nothing.  The verdict is kept beside the pool rather than inside the
+// proxy URL, because the URL is what gets dialled and anything added to it
+// has to survive that.
+const proxyKinds = new Map();
+
+function setProxyKinds(kinds) {
+  proxyKinds.clear();
+  if (!kinds || typeof kinds.forEach !== 'function') return;
+  kinds.forEach((kind, proxy) => {
+    if (kind === 'residential' || kind === 'datacenter') proxyKinds.set(String(proxy), kind);
+  });
+}
+
+function clearProxyKinds() {
+  proxyKinds.clear();
+}
+
 function classifyProxy(proxy) {
   if (!proxy) return 'direct';
+  const known = proxyKinds.get(String(proxy));
+  if (known) return known;
   const { host, user } = proxyParts(proxy);
   if (RESI_HOST.test(host) || RESI_USER.test(user)) return 'residential';
   if (DC_HOST.test(host) || DC_USER.test(user)) return 'datacenter';
@@ -408,4 +430,6 @@ module.exports = {
   partitionPool,
   googleProxyPool,
   otherProxyPool,
+  setProxyKinds,
+  clearProxyKinds,
 };

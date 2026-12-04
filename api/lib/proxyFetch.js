@@ -2,7 +2,7 @@
 
 const http = require('http');
 const { URL } = require('url');
-const { splitPool, intEnv } = require('./proxyPool');
+const { splitPool, intEnv, normalizeProxy, setProxyKinds } = require('./proxyPool');
 
 const PROXY_FETCH_URL = 'https://etherealproxyfetch.onrender.com/live.txt';
 
@@ -165,6 +165,51 @@ function shuffle(list) {
 
 let listCache = { at: 0, list: [] };
 
+// A feed can answer with a JSON document instead of a plain list.  The
+// fetcher does that when it has something to say about each exit: it has
+// opened a tunnel through the proxy, read the address the request came from
+// and looked that address up, so it knows whether the exit belongs to a
+// consumer network or to a hosting company.  A bare address in a list says
+// nothing about that, and a datacenter exit published as a residential one
+// is worse than no exit at all.
+//
+// The verdict is kept next to the pool instead of inside the proxy URL,
+// because the URL is what gets dialled.
+function parseJsonFeed(raw) {
+  const text = String(raw || '').trim();
+  if (!text.startsWith('{') && !text.startsWith('[')) return null;
+  let payload;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const entries = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload && payload.proxies)
+      ? payload.proxies
+      : null;
+  if (!entries) return null;
+
+  const list = [];
+  const kinds = new Map();
+  for (const entry of entries) {
+    const raw_line = typeof entry === 'string'
+      ? entry
+      : (entry.proxy_url || entry.endpoint || entry.hostport || '');
+    if (!raw_line) continue;
+    const proxy = normalizeProxy(raw_line);
+    if (!proxy) continue;
+    list.push(proxy);
+    if (entry && typeof entry === 'object') {
+      if (entry.residential === true) kinds.set(proxy, 'residential');
+      else if (entry.residential === false) kinds.set(proxy, 'datacenter');
+    }
+  }
+  if (!list.length) return null;
+  return { list, kinds };
+}
+
 async function downloadList(force) {
   const ttl = intEnv('PROXY_LIST_TTL_MS', 15000);
   if (!force && listCache.list.length && Date.now() - listCache.at < ttl) {
@@ -177,7 +222,14 @@ async function downloadList(force) {
     const res = await fetch(url, { signal: ac.signal, headers: { 'user-agent': 'gsearch-renderer' } });
     if (!res.ok) throw new Error(`proxy fetch HTTP ${res.status}`);
     const raw = await res.text();
+    const parsed = parseJsonFeed(raw);
+    if (parsed) {
+      setProxyKinds(parsed.kinds);
+      listCache = { at: Date.now(), list: parsed.list };
+      return parsed.list.slice();
+    }
     const list = splitPool(raw);
+    setProxyKinds(new Map());
     if (list.length) listCache = { at: Date.now(), list };
     return list;
   } finally {
@@ -275,6 +327,7 @@ module.exports = {
   checkProxy,
   checkTarget,
   downloadList,
+  parseJsonFeed,
   refreshLivePool,
   startProxyFetcher,
   stopProxyFetcher,

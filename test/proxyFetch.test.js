@@ -2,8 +2,8 @@
 
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { PROXY_FETCH_URL, getLivePool, setLivePoolForTests, fetcherInfo } = require('../api/lib/proxyFetch');
-const { getProxyPool, splitPool, setUserProxies, clearUserProxies } = require('../api/lib/proxyPool');
+const { PROXY_FETCH_URL, getLivePool, setLivePoolForTests, fetcherInfo, parseJsonFeed } = require('../api/lib/proxyFetch');
+const { getProxyPool, splitPool, setUserProxies, clearUserProxies, classifyProxy, setProxyKinds, clearProxyKinds } = require('../api/lib/proxyPool');
 
 after(() => {
   setLivePoolForTests([]);
@@ -62,4 +62,46 @@ test('port 1082 is stored as socks5', () => {
   assert.equal(pool.length, 1);
   assert.match(pool[0], /^socks5:\/\//);
   assert.match(pool[0], /residential\.example\.com:1082/);
+});
+
+test('a plain text feed is not read as JSON', () => {
+  assert.equal(parseJsonFeed('10.0.0.1:8080\n10.0.0.2:8080\n'), null);
+  assert.equal(parseJsonFeed(''), null);
+});
+
+test('a JSON feed becomes pool lines', () => {
+  const parsed = parseJsonFeed(JSON.stringify({
+    count: 2,
+    proxies: [
+      { proxy_url: 'http://user:pass@10.0.0.1:8080', residential: true },
+      { hostport: '10.0.0.2:3128', residential: false },
+    ],
+  }));
+  assert.ok(parsed);
+  assert.equal(parsed.list.length, 2);
+  assert.equal(parsed.list[0], 'http://user:pass@10.0.0.1:8080');
+  assert.equal(parsed.list[1], 'http://10.0.0.2:3128');
+});
+
+test('the verdict of a JSON feed overrides the guess made from the name', () => {
+  const parsed = parseJsonFeed(JSON.stringify({
+    proxies: [
+      { proxy_url: 'http://10.0.0.1:8080', residential: true },
+      { proxy_url: 'http://10.0.0.2:8080', residential: false },
+    ],
+  }));
+  setProxyKinds(parsed.kinds);
+  assert.equal(classifyProxy('http://10.0.0.1:8080'), 'residential');
+  assert.equal(classifyProxy('http://10.0.0.2:8080'), 'datacenter');
+  clearProxyKinds();
+  assert.equal(classifyProxy('http://10.0.0.1:8080'), 'datacenter');
+});
+
+test('an entry without a verdict is left to the name', () => {
+  const parsed = parseJsonFeed(JSON.stringify({
+    proxies: [{ proxy_url: 'http://10.0.0.3:8080' }],
+  }));
+  setProxyKinds(parsed.kinds);
+  assert.equal(classifyProxy('http://10.0.0.3:8080'), 'datacenter');
+  clearProxyKinds();
 });
