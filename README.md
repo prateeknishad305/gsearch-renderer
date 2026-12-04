@@ -648,6 +648,96 @@ nssm stop gsearch-renderer
 nssm remove gsearch-renderer confirm
 ```
 
+### 7. Android phone (Termux) — the free residential exit
+
+Every host above is a **hosting** address. Google refuses those, so the
+renderer has to be placed somewhere the address it leaves from is a
+*subscriber* address. A phone on a mobile line or a home broadband line is
+exactly that, and it costs nothing — the exit is the phone's own connection.
+
+This is the one deployment where the renderer genuinely gets a residential
+exit, so it is the one that answers Google.
+
+#### Step 1. Install Termux
+
+Install **Termux** (F-Droid build or the Play Store build — the GitHub build
+does not update from the Play Store and can end up on an old package set),
+open it once, and let it finish the initial setup.
+
+#### Step 2. Run the setup script
+
+```
+bash scripts/termux.sh
+```
+
+The script installs `nodejs-lts`, `git` and `chromium`, clones the repo into
+`~/gsearch-renderer`, installs the npm dependencies, writes `.env` with the
+Termux Chromium path, starts the server, and prints the verdict for the
+phone's own public address.
+
+Re-run it any time to update the code:
+
+```
+bash scripts/termux.sh
+```
+
+Start and stop it by hand:
+
+```
+bash scripts/termux.sh start
+bash scripts/termux.sh check
+```
+
+#### Step 3. Confirm the exit is residential
+
+```
+node scripts/resi-check.js --api http://127.0.0.1:3000 --ip-only
+```
+
+The verdict line is what matters:
+
+| Verdict | Meaning |
+|---|---|
+| `MOBILE residential` | the phone's carrier line — the best case |
+| `likely residential ISP` | a home broadband line — good |
+| `HOSTING/DC` | the phone is on a tether or the carrier resells a hosting range — no good for Google |
+| `VPN/proxy ASN` | the phone's traffic is already going through a proxy |
+
+#### Step 4. Keep it running
+
+Android kills background apps, so the server needs to survive the screen
+locking. Two options:
+
+- **Battery optimisation off**: Settings -> Apps -> Termux -> Battery ->
+  *Unrestricted*. This is the simplest fix and is enough for most phones.
+- **tmux** inside Termux, so the server keeps running when the Termux session
+  is closed:
+
+```
+pkg install tmux
+tmux new -d -s gsearch 'cd ~/gsearch-renderer && node server.js'
+tmux attach -t gsearch
+```
+
+Detach with `Ctrl-b d`.
+
+The port listens on `127.0.0.1` by default, so the renderer is reachable from
+the phone only. Put it behind an SSH tunnel or a reverse proxy if something
+else has to reach it:
+
+```
+ssh -L 3000:127.0.0.1:3000 user@your-host
+```
+
+#### Step 5. Point the other services at it
+
+```
+RENDERER_URL=http://127.0.0.1:3000
+```
+
+On a desktop, use the phone's LAN address instead, or an SSH tunnel from the
+desktop to the phone.
+
 Logs: `C:\apps\gsearch-renderer\logs\stdout.log` and `stderr.log`.
 
 ### Horizontal scale (Railway / Render / VPS / Windows RDP)
@@ -688,6 +778,14 @@ and goes straight to a parallel browser fetch (roughly half the latency). That b
 fetch also commits the navigation and waits for the result selector instead of blocking
 on `domcontentloaded`, which Google often never fires through slow exits. Set
 `LITE_GOOGLE_HTTP=1` to force the old HTTP-first behaviour, `0` to always skip it.
+
+**The free pool is datacenter-only.** Every exit in it is a hosting address, and
+a hosting address is exactly what Google refuses — the browser render gets through
+by executing the page, but it is a fight the pool cannot win on volume. A
+*residential* exit changes the game, and the only free source of one is a device
+you own: run the renderer on an Android phone (Termux) or a home connection and
+the address Google sees is a subscriber address. See
+[Android phone (Termux)](#7-android-phone-termux--the-free-residential-exit).
 
 ### Google lite: fewer blocks, lower latency, more signal
 

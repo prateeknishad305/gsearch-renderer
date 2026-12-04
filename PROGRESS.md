@@ -309,3 +309,77 @@ Touched endpoints: `GET /api/search` (`engine=google_lite`, `engine=google`).
 
 Touched modules: `api/lib/dork.js`, `api/lib/googleLite.js`, `api/lib/google.js`,
 `api/search.js`.
+
+## 2026-11-29 - The free residential exit: the renderer on an Android phone
+
+Every exit in the live proxy pool is a **hosting** address. The geo database
+flags 207 of the 269 pool entries as `hosting`, 58 of the remaining 62 as
+`proxy`, and the last four are VPS resellers — so the pool is datacenter
+only, and a datacenter address is exactly what Google refuses. The browser
+render gets through by executing the page, but it cannot win on volume.
+
+The free source of a residential exit is a device you own. An Android phone
+on a mobile line or a home broadband line leaves from a **subscriber**
+address, and that is the address Google accepts.
+
+`scripts/resi-check.js` already told the user to run `bash scripts/termux.sh`
+— **the script did not exist**. It does now.
+
+### What the script does
+
+`scripts/termux.sh [setup|start|check]`:
+
+- installs `nodejs-lts`, `git` and `chromium` through Termux's package
+  manager;
+- clones the repo into `~/gsearch-renderer` and installs the npm
+  dependencies;
+- writes `.env` with the Termux Chromium path, `CHROMIUM_SOURCE=system`;
+- starts the server and checks `/api/health`;
+- prints the verdict for the phone's own public address.
+
+Re-running it updates the code in place.
+
+### Chromium on Termux
+
+Termux keeps its packages under its own prefix, so the Android build has no
+`/usr/bin/chromium`. `api/lib/chromium.js` now:
+
+- reads the prefix from `PREFIX` and looks for `$PREFIX/bin/chromium` when
+  no system binary is found;
+- adds `--single-process --no-zygote` on Termux, because Chromium there runs
+  without the Linux namespaces it expects and the default process model does
+  not come up;
+- reports `platform: "termux"` in `/api/health`.
+
+### Verified
+
+- `npm test` — **242 passed** (246 with the new Termux cases);
+- `node --test test/chromium.test.js` — 12/12 pass;
+- `bash -n scripts/termux.sh` — clean.
+
+Touched modules: `api/lib/chromium.js`, `scripts/termux.sh`.
+
+Touched endpoints: `GET /api/health` (`runtime.platform`).
+
+### An exit that is known to be gated is not a plain-HTTP exit
+
+An exit that answered with Google's JS shell is remembered as gated, but the
+renderer still counted it as a residential exit when it chose the transport
+ladder. Every request then paid for a plain-HTTP race that could not work
+before the browser was reached.
+
+`httpIsUseful` now ignores exits that are already known to be gated, and a
+request that pinned the proxy transport no longer keeps the pin when the exit
+behind it turned out to be gated. The browser goes first in that case, and
+the exit is not raced again for a result it has already refused.
+
+`exitState.isGated` is the new reader for that state.
+
+### Verified
+
+- `npm test` — **246 passed**;
+- `node --test test/googleLite.test.js` — 19/19 pass;
+- live: with one gated exit in the pool, the new renderer spends no plain-HTTP
+  race on it, the old one does.
+
+Touched modules: `api/lib/exitState.js`, `api/lib/googleLite.js`.
