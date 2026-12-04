@@ -28,6 +28,7 @@ const { send, cors, authOk, unauthorized, maskProxy } = require('./lib/http');
 const { parseShodanOptions, applyShodanOptions, active: shodanOptionsActive } = require('./lib/shodanQuery');
 const { parseResultFilters, applyDomainFilters } = require('./lib/resultFilter');
 const { parseDork, engineSupport, adaptQuery, dedupeResults, enforceDork, isHostSiteTarget } = require('./lib/dork');
+const capability = require('./lib/capability');
 const circuit = require('./lib/circuit');
 const stats = require('./lib/stats');
 const g = require('./lib/google');
@@ -125,25 +126,23 @@ function googleStandalone() {
   return String(process.env.GOOGLE_STANDALONE || '0') !== '0';
 }
 
-function resolveTryList(engineList, query) {
+function resolveTryList(engineList, query, dorkInfo) {
   const noFallback = noFallbackRequested(query);
   if (noFallback) return { noFallback, tryList: engineList.slice() };
   if (googleStandalone() && engineList.length === 1 && isGoogleEngine(engineList[0])) {
     return { noFallback: true, tryList: engineList.slice() };
   }
-  return { noFallback, tryList: withFallbacks(engineList) };
+  return { noFallback, tryList: withFallbacks(engineList, dorkInfo) };
 }
 
 // Appends the fallback chain to an engine list, preserving order and dropping
 // duplicates. With AUTO_FALLBACK=0 the list is returned untouched.
-function fallbackDelayMs() {
-  const v = parseInt(process.env.GOOGLE_FALLBACK_DELAY_MS, 10);
-  if (Number.isFinite(v) && v >= 0) return v;
-  return 1500;
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+// How much of the request budget to keep for an engine that has not run yet.
+// The plain-HTTP engines answer in a fraction of a second; a browser render
+// needs seconds, so it is not reserved for.
+function fallbackReserveMs(engine) {
+  if (isGoogleEngine(engine)) return 0;
+  return Math.max(1000, intEnv('FALLBACK_RESERVE_MS', 3000));
 }
 
 // Caps a transport that has no internal deadline of its own. Without this a
@@ -162,11 +161,147 @@ function withDeadline(promise, ms, code) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+function fallbackDelayMs() {
+  const v = parseInt(process.env.GOOGLE_FALLBACK_DELAY_MS, 10);
+  if (Number.isFinite(v) && v >= 0) return v;
+  return 1500;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function withGoogleLiteFallback(list) {
   // google_lite already renders with Chromium internally when the HTTP exits
   // fail, so a separate chrome attempt only duplicates the slowest path and
   // burns the request budget before the external engines get a turn.
   return list.slice();
+}
+
+// True when this environment cannot serve the request at all: the last
+// measurement found that no engine answered and that there is no usable exit
+// to try. Only engines the measurement knows about are refused, and the
+// refusal can be switched off with CAPABILITY_FASTFAIL=0.
+function environmentCannotServe(engine) {
+  if (String(process.env.CAPABILITY_FASTFAIL || '1') === '0') return false;
+  if (!capability.nothingWorks()) return false;
+  const profile = capability.get();
+  const probed = new Set(Object.keys((profile && profile.engines) || {}));
+  return probed.has(engine) || isGoogleEngine(engine);
+}
+
+// Why a Google dork could not be satisfied, when the proxy pool is the
+// reason. Empty when there is nothing specific to say.
+function dorkObstacleNote() {
+  try {
+    const { getShardPool, googleProxyPool } = require('./lib/proxyPool');
+    const { getLivePool } = require('./lib/proxyFetch');
+    const googleLite = require('./lib/googleLite');
+    const local = googleProxyPool(getShardPool());
+    const live = getLivePool();
+    return googleLite.dorkObstacle(live.length ? live : local);
+  } catch {
+    return '';
+  }
+}
+
+// The operators that were applied, so the error message names them.
+function dorkFilterLabel(dorkInfo) {
+  const ops = Object.keys((dorkInfo && dorkInfo.operators) || {});
+  return ops.length ? ops.map((k) => `${k}:`).join('/') : 'site:/filetype:';
+}
+
+// The slice of the request budget the lite path may use for a dork. The
+// operator-aware engines behind it answer in milliseconds, so Google does not
+// need the whole budget.
+function dorkLiteBudgetMs() {
+  const v = parseInt(process.env.LITE_DORK_ENGINE_MS, 10);
+  if (Number.isFinite(v) && v > 0) return v;
+  return 8000;
+}
+
+// For a dork, the plain-HTTP engines use their lite path only. Their browser
+// fallback costs seconds and cannot add anything the operator-aware lite path
+// does not already have.
+function dorkLiteOnly(engine, dorkMode, liteOnly) {
+  if (liteOnly) return true;
+  if (!dorkMode) return false;
+  return !isGoogleEngine(engine);
+}
+
+// For a dork, the engines that honour site:/filetype: without a browser
+// answer in milliseconds, while the primary Google path needs a browser.
+// Racing them turns a slow chain into a fast answer without giving up the
+// primary engine: whoever produces on-target results first wins.
+async function raceDorkEngines(engines, ctx) {
+  const runs = engines.map((engine) =>
+    (async () => {
+      const r = await searchEngine({
+        engine,
+        query: adaptQuery(ctx.q, engine),
+        num: ctx.num,
+        pages: ctx.pages,
+        start: ctx.start,
+        hl: ctx.hl,
+        gl: ctx.gl,
+        proxy: ctx.proxy,
+        debug: ctx.debug,
+        autoPages: ctx.autoPages,
+        proxyless: ctx.proxyless,
+        liteOnly: dorkLiteOnly(engine, ctx.dorkMode, ctx.liteOnly),
+        renderOnly: ctx.renderOnly,
+        browser: ctx.browser,
+        deadlineAt: ctx.deadlineAt,
+        tbs: ctx.tbs,
+        before: ctx.before,
+        after: ctx.after,
+      });
+      const raw = r.results || [];
+      let items = applyDomainFilters(raw, ctx.resultFilters);
+      items = enforceDork(items, ctx.dorkInfo);
+      if (!items.length) {
+        const e = new Error(`Engine "${engine}" returned no on-target result`);
+        e.code = 'EMPTY_RESULTS';
+        // The engine did answer, every hit was off target: that is a real
+        // answer, not an unreachable engine.
+        e.filteredOut = raw.length > 0;
+        throw e;
+      }
+      return { engine, r, items };
+    })(),
+  );
+  // The losers keep running in the background; absorb their rejections.
+  for (const p of runs) p.catch(() => {});
+  return new Promise((resolve, reject) => {
+    let pending = runs.length;
+    let lastErr = null;
+    const outcomes = [];
+    for (let i = 0; i < runs.length; i += 1) {
+      const engine = engines[i];
+      const startedAt = Date.now();
+      runs[i].then(
+        (value) => resolve(value),
+        (err) => {
+          lastErr = err;
+          outcomes.push({
+            engine,
+            success: false,
+            code: (err && err.code) || 'ERROR',
+            duration_ms: Date.now() - startedAt,
+            raced: true,
+            filtered_out: !!(err && err.filteredOut),
+            ...(err && err.blockKind ? { block_kind: err.blockKind } : {}),
+          });
+          pending -= 1;
+          if (pending === 0) {
+            const failure = lastErr || new Error('no engine answered');
+            failure.outcomes = outcomes;
+            reject(failure);
+          }
+        },
+      );
+    }
+  });
 }
 
 // True when the lite transport would have to render in a browser anyway. In
@@ -182,18 +317,46 @@ function liteNeedsBrowser() {
   }
 }
 
-function withFallbacks(list) {
+function withFallbacks(list, dorkInfo) {
   const out = withGoogleLiteFallback(list);
   if (!autoFallbackEnabled()) return out;
   if (googleStandalone() && list.length === 1 && isGoogleEngine(list[0])) return out;
   const seen = new Set(out);
+  const chain = [];
   for (const e of AUTO_FALLBACK_CHAIN) {
     if (!seen.has(e)) {
       seen.add(e);
-      out.push(e);
+      chain.push(e);
     }
   }
-  return out;
+  // A dork query needs an engine that honours the operator. Google serves a
+  // degraded SERP without operator support on a share of its exits, so the
+  // operator-capable engines are tried before the (expensive) browser
+  // fallback, and long before the budget runs out.
+  //
+  // The engines without operator support stay in the chain: their operator is
+  // stripped from the query and the constraint is enforced on their results,
+  // so they can still answer with on-target hits. Dropping them would leave a
+  // dork with nothing to fall back on.
+  if (dorkInfo && dorkInfo.has_operators) {
+    const sites = dorkInfo.site_targets || [];
+    const capable = chain.filter((e) => {
+      if (!sites.length) return true;
+      return engineSupport(e, dorkInfo).supported.includes('site');
+    });
+    const rest = chain.filter((e) => !capable.includes(e));
+    const ordered = capable.concat(rest);
+    if (ordered.length) {
+      const chromeIdx = out.indexOf('chrome');
+      const insertAt = chromeIdx >= 0 ? chromeIdx : out.length;
+      out.splice(insertAt, 0, ...ordered);
+      chain.length = 0;
+    }
+  }
+  // What this environment can do decides the order of the fallback: the
+  // engines that answer here come first, the ones that were measured as
+  // broken come last. The requested engine always stays in front.
+  return out.concat(capability.orderEngines(chain));
 }
 
 // Codes that mean "this engine could not be fetched from here" rather than a
@@ -207,6 +370,11 @@ function publicCode(code) {
 
 function publicMessage(engine, err) {
   const code = err && err.code;
+  // A block is not an unreachable engine: say what Google answered with.
+  if (err && err.blockKind) {
+    const described = require('./lib/googleBlock').describe({ kind: err.blockKind, reason: err.blockReason });
+    return `${described}. No results were returned.`;
+  }
   if (UNAVAILABLE_CODES.has(code) || code === 'LITE_EMPTY') {
     return `Engine "${engine}" could not be reached from this network. No results were returned.`;
   }
@@ -382,10 +550,24 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
     !(!liteOnly && isGoogleEngine(engine) && liteNeedsBrowser()) &&
     (liteOnly || (!debug && liteEnabled(engine)));
   let liteAttempted = false;
+  let liteError = null;
   if (tryLite && Date.now() + 2500 < deadline) {
     liteAttempted = true;
     try {
-      const litePromise = fastLiteSearch({ engine, query, num: cap, hl, gl, start, tbs, before, after, proxyless: effectiveProxyless, browser: renderBrowser, deadlineAt: deadline });
+      const litePromise = fastLiteSearch({
+        engine,
+        query,
+        num: cap,
+        hl,
+        gl,
+        start,
+        tbs,
+        before,
+        after,
+        proxyless: effectiveProxyless,
+        browser: renderBrowser,
+        deadlineAt: deadline,
+      });
       // Operator queries are soft-blocked by Google far more often, so they
       // get a shorter slice of the budget and hand the rest to DDG/Bing.
       // The lite path is only the fast fallback for the full Google engine, so
@@ -394,7 +576,10 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
       const remaining = deadline - Date.now();
       const liteBudget = liteOnly
         ? remaining
-        : Math.max(2500, Math.min(dorkQuery ? 9000 : 6000, Math.floor(remaining * 0.4)));
+        : Math.max(
+            2500,
+            Math.min(dorkQuery ? dorkLiteBudgetMs() : 6000, Math.floor(remaining * 0.4)),
+          );
       const lite = await withDeadline(litePromise, liteBudget, 'TIMEOUT');
       if (lite.results && lite.results.length) {
         circuit.record(engine, 'OK');
@@ -414,13 +599,25 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
         };
       }
     } catch (err) {
+      liteError = err;
       if (liteOnly || skipRender(engine) || (engine !== 'google' && isHardBlock(err))) {
         if (err && err.code) throw err;
-        const e = new Error(`Engine "${engine}" lite path empty`);
+        // Keep the cause: "lite path empty" on its own is impossible to act on.
+        const e = new Error(`Engine "${engine}" lite path empty: ${(err && err.message) || 'unknown'}`);
         e.code = 'LITE_EMPTY';
+        e.cause = err;
         throw e;
       }
     }
+  }
+  // The browser render is the expensive path. When this engine's slice of the
+  // request budget is already gone, the engines behind it must get their
+  // share: a dork that needs bing/duckduckgo has to reach them.
+  if (deadlineAt && Date.now() + 1200 >= deadlineAt) {
+    if (liteError && liteError.code) throw liteError;
+    const e = new Error(`Engine "${engine}" ran out of request budget`);
+    e.code = 'BUDGET_EXHAUSTED';
+    throw e;
   }
    if (liteOnly || skipRender(engine)) {
      const e = new Error(`Engine "${engine}" has no lite results`);
@@ -525,6 +722,9 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
           console.error(`[attempt] engine=${engine} took ${Date.now() - attemptStart}ms (render ${r.duration_ms}ms)`);
         }
         if (dorkScoped) {
+          // The exit answered, but every hit was off target. That is a real
+          // answer from a surface that ignored the operator, so the exit is
+          // remembered as such and the next round lands on a different one.
           const kept = enforceDork(r.results || [], dorkInfo);
           googleIp.recordScoped(candidate, kept.length > 0);
           if (!kept.length && (r.results || []).length) {
@@ -984,8 +1184,45 @@ async function handleSearch(req, res) {
   }
 
   const requested = engineList[0];
-  const { noFallback, tryList } = resolveTryList(engineList, req.query);
+  // Keep the measurement of this environment current. The refresh runs in the
+  // background, so a stale profile only costs accuracy, never latency.
+  if (!capability.isFresh()) capability.refreshInBackground();
+  const { noFallback, tryList } = resolveTryList(engineList, req.query, dorkInfo);
   const attemptsDetail = [];
+  // When the last measurement of this environment found that nothing answers
+  // here, say so at once instead of walking the whole chain. It is the
+  // difference between a 10ms answer and an 18s timeout.
+  if (environmentCannotServe(requested)) {
+    const summary = capability.summary();
+    const failed = {
+      engine: requested,
+      requested_engine: requested,
+      fallback: false,
+      engines_tried: [requested],
+      query: q,
+      success: false,
+      code: 'NO_ENGINE_AVAILABLE',
+      error:
+        'No engine can be reached from this environment: the last measurement found ' +
+        'that no engine answered and no usable proxy exit is available.',
+      count: 0,
+      results: [],
+      duration_ms: Date.now() - t0,
+      response_time_ms: Date.now() - t0,
+      auto_fallback: !noFallback && !googleStandalone(),
+      dork: dorkBody(requested),
+      dedupe: wantDedupe,
+    };
+    if (explain) {
+      failed.diagnostics = {
+        mode: 'environment',
+        requested_engine: requested,
+        engines: [],
+        environment: summary,
+      };
+    }
+    return send(res, failed);
+  }
   let lastErr = new Error('no engine produced a result');
   // Set when an engine returned hits that the dork/domain filters removed.
   let dorkFilteredOut = false;
@@ -993,34 +1230,180 @@ async function handleSearch(req, res) {
   // plus the resolution of the encrypted links, which does not fit in the short
   // window the plain HTTP engines use.
   const deadlineAt = Date.now() + searchBudgetMs(requested);
+  // The engines that answered the last measurement of this environment.
+  const workingHere = new Set(capability.workingEngines());
   let prevEngine = null;
+  // The engines that already ran inside the dork race do not run again in the
+  // sequential pass: they had their chance and their budget.
+  const racedEngines = new Set();
   for (let ei = 0; ei < tryList.length; ei += 1) {
-    const engine = tryList[ei];
+    let engine = tryList[ei];
     if (Date.now() >= deadlineAt - 1500) break;
+    if (racedEngines.has(engine)) {
+      // The race already ran this engine and recorded what it did.
+      continue;
+    }
+    // For a dork the browser fallback repeats what google_lite already tried
+    // on the same modern surface. Skipping it keeps a failing dork fast
+    // instead of paying for a second render.
+    if (dorkMode && engine === 'chrome' && engine !== requested) {
+      attemptsDetail.push({
+        engine,
+        success: false,
+        code: 'SKIPPED_DORK',
+        duration_ms: 0,
+      });
+      continue;
+    }
     if (prevEngine === 'google_lite' && engine === 'chrome') {
       const pause = fallbackDelayMs();
       if (pause && Date.now() + pause + 1500 < deadlineAt) await sleep(pause);
     }
     prevEngine = engine;
     const startedAt = Date.now();
-    // Reserve ~8s per remaining fallback engine so a slow first engine (Google
-    // on datacenter IPs) cannot consume the whole budget and starve the chain.
-    const remaining = tryList.length - ei - 1;
-    const reserve = remaining > 0 ? Math.min(remaining * 4000, Math.max(0, deadlineAt - startedAt - 4000)) : 0;
-    const engineDeadline = Math.min(deadlineAt, startedAt + Math.max(4000, deadlineAt - startedAt - reserve));
+    // Reserve a slice for every remaining fallback engine so a slow first
+    // engine (Google on datacenter IPs) cannot consume the whole budget and
+    // starve the chain. The plain-HTTP engines answer in well under a second,
+    // the browser paths need much more, so only the cheap ones are reserved.
+    const remaining = tryList.slice(ei + 1);
+    // For a dork the engines that honour site:/filetype: without a browser
+    // are the ones that can still answer, so they get a bigger slice.
+    const reserve = remaining.reduce((sum, e) => {
+      const base = fallbackReserveMs(e);
+      const capable = dorkMode && engineSupport(e, dorkInfo).supported.includes('site');
+      return sum + (capable ? base * 2 : base);
+    }, 0);
+    let engineDeadline = Math.min(deadlineAt, startedAt + Math.max(3000, deadlineAt - startedAt - reserve));
+    // An engine that answers here in 150ms does not need seconds, and one that
+    // was measured as broken should not hold the budget at all. The slice is
+    // measured per environment, so it fits the sandbox the renderer runs in.
+    const minSlice = isGoogleEngine(engine) ? 6000 : 1200;
+    engineDeadline = Math.min(
+      engineDeadline,
+      startedAt + capability.engineBudgetMs(engine, deadlineAt - startedAt - reserve, minSlice),
+    );
+    if (isGoogleEngine(engine) && capability.googleMode() === 'no') {
+      // Google cannot be reached from this environment at all: the plain HTTP
+      // surface does not answer and there is no exit that can serve it. A
+      // render cannot help either, so it must not take the whole budget away
+      // from the engines that do work here.
+      //
+      // A gated Google is NOT in this case: the browser passes the JavaScript
+      // gate, so the render is the way out and it gets the budget it needs.
+      const dead = Math.max(3000, intEnv('LITE_GOOGLE_DEAD_MS', 5000));
+      engineDeadline = Math.min(engineDeadline, startedAt + dead);
+    }
+    if (dorkMode && engine === 'google_lite' && remaining.length) {
+      // Google honours site: only on the exits that serve the modern surface
+      // to a clean IP. The browser path must not starve bing/duckduckgo, which
+      // honour the operator without a browser.
+      //
+      // The cap only makes sense when there is somebody to leave the room
+      // for. With no engine left in the chain the browser render needs the
+      // whole budget: a cold render takes longer than this cap, so cutting
+      // it short would fail a request that had nowhere else to go.
+      const cap = Math.max(3000, intEnv('LITE_DORK_ENGINE_MS', 8000));
+      engineDeadline = Math.min(engineDeadline, startedAt + cap);
+    }
     try {
       const engineQuery = dorkMode ? adaptQuery(q, engine) : q;
       // Google drops the "site:" operator on automated traffic and answers
       // with a broad SERP, so every hit is on another host and the dork filter
       // empties the list. Another exit often answers with the filtered SERP,
       // so the engine is asked again before the chain moves on.
-      const dorkRetries = isGoogleEngine(engine) && dorkMode ? intEnv('GOOGLE_DORK_RETRIES', 1) : 0;
+      //
+      // The primary engine and the engines that honour the operator without a
+      // browser go at the same time. Google only answers site: from a share of
+      // its exits, and it needs a browser to do it, so waiting for it before
+      // asking bing means a slow answer to a question bing can answer in a
+      // fraction of a second.
+      const dorkRetries =
+        dorkMode && isGoogleEngine(engine) ? Math.max(0, intEnv('DORK_RETRIES', 2) - 1) : 0;
       let r = null;
-      let fetched = 0;
       let results = [];
+      let fetched = 0;
       let filteredAny = false;
+      let raced = false;
+      const dorkRace =
+        dorkMode && dorkInfo.has_operators && ei === 0 && !noFallback
+          ? [engine].concat(
+              tryList
+                .slice(1)
+                .filter(
+                  (e) =>
+                    // The chrome engine is the browser fallback: racing it
+                    // with google_lite only makes two renders compete for the
+                    // same pool. The plain-HTTP engines are the interesting
+                    // opponents, they answer in milliseconds.
+                    e !== 'chrome' &&
+                    engineSupport(e, dorkInfo).supported.includes('site') &&
+                    // An engine that does not answer in this environment does
+                    // not belong in a race: it can only waste the budget.
+                    (workingHere.size === 0 || workingHere.has(e)),
+                ),
+            )
+          : null;
+      if (dorkRace && dorkRace.length > 1) {
+        // Whatever happens, these engines have had their chance: they must
+        // not run a second time in the sequential pass.
+        for (const e of dorkRace) racedEngines.add(e);
+        try {
+          const winner = await raceDorkEngines(dorkRace, {
+            q,
+            dorkInfo,
+            dorkMode,
+            num,
+            pages,
+            start,
+            hl,
+            gl,
+            proxy,
+            debug,
+            autoPages,
+            proxyless,
+            liteOnly: dorkLiteOnly(engine, dorkMode, liteOnly),
+            renderOnly,
+            browser,
+            deadlineAt: engineDeadline,
+            tbs,
+            before,
+            after,
+          });
+          engine = winner.engine;
+          r = winner.r;
+          results = winner.items;
+          fetched = (r.results || []).length;
+          raced = true;
+        } catch (raceErr) {
+          if (raceErr && raceErr.filteredOut) dorkFilteredOut = true;
+          // Report what each engine in the race did, not just the last error.
+          const outcomes = (raceErr && raceErr.outcomes) || [];
+          for (const o of outcomes) {
+            if (o.filtered_out) dorkFilteredOut = true;
+            attemptsDetail.push(o);
+          }
+          lastErr = raceErr && raceErr.code ? raceErr : Object.assign(new Error('no engine answered the dork'), { code: 'EMPTY_RESULTS' });
+          // Every engine in the race had its chance; running them again in
+          // the sequential pass would only spend the budget twice.
+          continue;
+        }
+      }
       for (let attempt = 0; attempt <= dorkRetries; attempt += 1) {
-        r = await searchEngine({ engine, query: engineQuery, num, pages, start, hl, gl, proxy, debug, autoPages, proxyless, liteOnly, renderOnly, browser, browserReq, deadlineAt: engineDeadline, tbs, before, after });
+        // A raced winner already carries its result object; the normal path
+        // still has to fetch one.
+        if (r === null) {
+          // A retry after an off-target answer has to leave the exit that
+          // produced it: the same exit serves the same degraded SERP.
+          let attemptProxy = proxy;
+          if (dorkMode && attempt > 0) {
+            attemptProxy = undefined;
+            if (isGoogleEngine(engine)) {
+              const { dropStickyGoogleProxy } = require('./lib/proxyPool');
+              dropStickyGoogleProxy(`g:${engineQuery}|${hl}|${gl}`);
+            }
+          }
+          r = await searchEngine({ engine, query: engineQuery, num, pages, start, hl, gl, proxy: attemptProxy, debug, autoPages, proxyless, liteOnly: dorkLiteOnly(engine, dorkMode, liteOnly), renderOnly, browser, browserReq, deadlineAt: engineDeadline, tbs, before, after });
+        }
         fetched = (r.results || []).length;
         results = shodanOptionsActive(shodanOpts)
           ? applyShodanOptions(r.results, shodanOpts)
@@ -1038,7 +1421,7 @@ async function handleSearch(req, res) {
           break;
         }
         if (results.length || fetched === 0 || attempt === dorkRetries) break;
-        if (Date.now() >= engineDeadline - 2000) break;
+        if (Date.now() >= engineDeadline - 1000) break;
       }
       if (wantDedupe) results = dedupeResults(results, num);
       results = withRanks(results);
@@ -1075,6 +1458,7 @@ async function handleSearch(req, res) {
         success: true,
         code: 'OK',
         duration_ms: r.duration_ms,
+        ...(raced ? { raced: true } : {}),
       });
       const body = {
         engine,
@@ -1164,11 +1548,13 @@ async function handleSearch(req, res) {
     duration_ms: Date.now() - t0,
     code: lastErr.code || 'ERROR',
   });
-  // When an engine answered but every hit was removed by the dork filter, say
-  // so instead of claiming the engine could not be reached.
+  // When an engine answered but every hit was removed by the site:/filetype:
+  // filter, say so instead of claiming the engine could not be reached.
   const filteredCode = dorkFilteredOut ? 'EMPTY_RESULTS' : publicCode(lastErr.code);
-  const dorkOps = Object.keys(dorkInfo.operators || {});
-  const filterLabel = dorkOps.length ? dorkOps.map((k) => `${k}:`).join('/') : 'dork';
+  // A dork that failed because of the proxy pool should say so: the caller
+  // can fix that, unlike a failed search.
+  const obstacle = dorkMode && dorkInfo.has_operators ? dorkObstacleNote() : '';
+  const obstacleNote = obstacle ? ` Reason: ${obstacle}.` : '';
   const failed = {
     engine: requested,
     requested_engine: requested,
@@ -1177,9 +1563,13 @@ async function handleSearch(req, res) {
     query: q,
     success: false,
     code: filteredCode,
+    // What Google answered with, when the answer was a block.
+    ...(lastErr && lastErr.blockKind
+      ? { block: { kind: lastErr.blockKind, reason: lastErr.blockReason || null } }
+      : {}),
     error: dorkFilteredOut
-      ? `Search returned results, but none matched the ${filterLabel} filter for "${q}".`
-      : publicMessage(requested, lastErr),
+      ? `Search returned results, but none matched the ${dorkFilterLabel(dorkInfo)} filter for "${q}".${obstacleNote}`
+      : `${publicMessage(requested, lastErr)}${obstacleNote}`,
     count: 0,
     results: [],
     duration_ms: Date.now() - t0,
@@ -1194,6 +1584,7 @@ async function handleSearch(req, res) {
       requested_engine: requested,
       auto_fallback: !noFallback && !googleStandalone(),
       engines: attemptsDetail,
+      ...(obstacle ? { obstacle } : {}),
     };
   }
   return send(res, failed);
