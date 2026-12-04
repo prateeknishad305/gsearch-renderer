@@ -733,7 +733,7 @@ The renderer now **measures its environment once** and uses the measurement:
 |----------|-------------------------------|
 | which engines answer, and how fast | the fallback chain is ordered by what answers here, fastest first |
 | how long an engine needs | an engine that answers in 150 ms gets a small slice of the request budget, one that needs seconds gets a bigger one |
-| whether the plain-HTTP Google surface answers | the Google path does not spend a race on a surface that is known to answer with an interstitial |
+| whether the plain-HTTP Google surface answers | the Google path does not spend a race on a surface that is known to answer with an interstitial. A surface that is only *gated* is not mistaken for a dead Google: the browser render passes the JavaScript gate, so the render is still tried |
 | whether a browser is available | the render gets the time it needs to start, or is skipped when there is none |
 | whether any proxy exit is usable | a Google dork that cannot be satisfied by the pool says so instead of failing mysteriously |
 | whether *anything* answers | a request that cannot be served fails in milliseconds with a reason, instead of walking the whole chain into a timeout |
@@ -751,7 +751,7 @@ curl localhost:3000/api/health | jq .environment
 {
   "measured": true,
   "google": { "mode": "gated", "ms": 221, "reason": "interstitial" },
-  "google_mode": "no",
+  "google_mode": "browser",
   "working": ["bing", "duckduckgo"],
   "broken": ["mojeek", "brave", "startpage", "ecosia", "qwant", "yahoo"],
   "pool": { "total": 15, "residential": 0, "datacenter": 15, "usable": 0 },
@@ -771,10 +771,12 @@ and at startup:
 just a string that is passed to Google: the result has to be *on target*, and
 that needs three things working together.
 
-**The right surface.** Google's basic-HTML backend (`gbv=2`) ignores the
-operators completely. A dork therefore always uses the modern SERP surface,
-which means a Chromium render for that query, and the plain-HTTP path is
-skipped instead of being spent on a page that cannot honour the operator.
+**The right surface.** The operator does not travel inside the query string.
+Google drops `site:` from `q` on automated traffic, so it travels as
+`as_sitesearch` / `as_filetype` instead and the query string keeps the plain
+words. Every query starts on the cheap basic-HTML backend (`gbv=2`), and the
+modern SERP surface is the escalation when the cheap one does not honour
+the operator.
 
 **The right host.** Bing wraps every result in a click tracker
 (`/ck/a?...&u=a1<base64url>`). The real destination only exists in that

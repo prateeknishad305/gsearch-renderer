@@ -88,7 +88,9 @@ test('a stale measurement is not trusted', () => {
 test('the google mode follows what the environment offers', () => {
   capability.setProfile(profile());
   // The plain HTTP surface is gated here and there is no residential exit.
-  assert.equal(capability.googleMode(), 'no');
+  // The browser passes the JavaScript gate, so the render is the way out:
+  // a gated Google is not a dead Google.
+  assert.equal(capability.googleMode(), 'browser');
 
   capability.setProfile(profile({ google: { mode: 'serp', ms: 100 } }));
   assert.equal(capability.googleMode(), 'direct');
@@ -97,6 +99,59 @@ test('the google mode follows what the environment offers', () => {
     profile({ pool: { total: 10, residential: 4, datacenter: 6, unknown: 0, usable: 10 } }),
   );
   assert.equal(capability.googleMode(), 'exit');
+
+  // Google does not answer at all and no exit can serve it: that is dead.
+  capability.setProfile(profile({ google: { mode: 'unreachable', ms: 100, reason: 'refused' } }));
+  assert.equal(capability.googleMode(), 'no');
+});
+
+test('a gated Google is not cut short, so google_lite answers instead of falling back', async () => {
+  // The plain HTTP surface is gated here, but the browser render passes the
+  // gate. Treating "gated" as "Google is dead here" cut the render short and
+  // turned every google_lite request into a fallback answer.
+  const http = require('http');
+  const { handle } = require('../server');
+  const googleLite = require('../api/lib/googleLite');
+  const original = googleLite.fetchGoogleLite;
+  const prevDead = process.env.LITE_GOOGLE_DEAD_MS;
+  process.env.LITE_GOOGLE_DEAD_MS = '500';
+  const srv = http.createServer((req, res) => {
+    Promise.resolve(handle(req, res)).catch((err) => {
+      res.statusCode = 500;
+      res.end(String(err && err.message));
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
+  capability.setProfile(profile());
+  googleLite.fetchGoogleLite = async () => {
+    // Longer than the dead-environment cap (whose floor is 3s), so a cap
+    // that still applies would kill the render before it can answer.
+    await new Promise((r) => setTimeout(r, 3200));
+    return {
+      html:
+        '<div class="g"><a href="https://www.python.org/3/"><h3>Python</h3></a>' +
+        '<cite>https://www.python.org/3/</cite></div>',
+      transport: 'chrome',
+      proxy: null,
+    };
+  };
+  try {
+    const res = await fetch(
+      `http://127.0.0.1:${port}/api/search?q=asyncio&engine=google_lite&fallback=0&nocache=1&explain=1`,
+    );
+    const body = await res.json();
+    assert.equal(body.success, true, JSON.stringify(body));
+    assert.equal(body.engine, 'google_lite');
+    assert.equal(body.fallback, false);
+    assert.ok(body.results.length >= 1, 'the render must deliver its results');
+  } finally {
+    googleLite.fetchGoogleLite = original;
+    if (prevDead === undefined) delete process.env.LITE_GOOGLE_DEAD_MS;
+    else process.env.LITE_GOOGLE_DEAD_MS = prevDead;
+    capability.reset();
+    await new Promise((r) => srv.close(r));
+  }
 });
 
 test('the fallback chain follows the measured order', () => {
@@ -125,12 +180,16 @@ test('a request fails fast when this environment can serve nothing', async () =>
   const { port } = srv.address();
   capability.setProfile(
     profile({
+      // Nothing answers, there is no usable exit and the browser does not
+      // work either: there is no path left, so the answer is immediate.
+      google: { mode: 'unreachable', ms: 50, reason: 'refused' },
       engines: {
         bing: { ok: false, ms: 50, count: 0, reason: 'blocked' },
         duckduckgo: { ok: false, ms: 50, count: 0, reason: 'blocked' },
         mojeek: { ok: false, ms: 50, count: 0, reason: 'blocked' },
       },
       pool: { total: 3, residential: 0, datacenter: 3, unknown: 0, usable: 0 },
+      chromium: { ok: false, at: Date.now() },
     }),
   );
   try {

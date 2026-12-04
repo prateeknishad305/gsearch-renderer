@@ -195,13 +195,26 @@ function noteChromium(ok) {
 
 // ----------------------------------------------------------------- using it
 
-// How the Google path can work here: 'direct' when the plain HTTP surface
-// answers from this machine, 'exit' when it needs a proxy, 'no' when it
-// cannot work here at all.
+// How the Google path can work here:
+//   'direct'  - the plain HTTP surface answers from this machine
+//   'exit'    - the plain HTTP surface is blocked here, but an exit may serve it
+//   'browser' - the plain HTTP surface is blocked here, but the browser render
+//                passes the JavaScript gate, so the render is the way out
+//   'no'      - Google cannot be reached from here at all
+//
+// The measurement probes the plain HTTP surface, so 'gated' only says that
+// surface is blocked. It does not say that Google is unreachable: the browser
+// render executes the JavaScript the gate asks for, and the render is how
+// this codebase reaches Google when the cheap surface is refused.
 function googleMode() {
   if (!profile || !profile.google) return 'unknown';
   if (profile.google.mode === 'serp') return 'direct';
+  // An exit that is not a datacenter IP may still serve a real SERP over plain
+  // HTTP, and that is much cheaper than a render.
   if (profile.pool.residential > 0 || profile.pool.unknown > 0) return 'exit';
+  // The plain HTTP surface answered with an interstitial. The browser passes
+  // the JavaScript gate, so the render is the way out - not a dead end.
+  if (profile.google.mode === 'gated') return 'browser';
   return 'no';
 }
 
@@ -270,6 +283,10 @@ function nothingWorks() {
   if (!engines.length) return false;
   if (engines.some((e) => e.ok)) return false;
   const g = profile.google || {};
+  // The browser render is a path of its own: it passes the JavaScript gate,
+  // so a gated Google is still an answer waiting to be rendered. Failing fast
+  // here would throw away the only path that can still work.
+  if (g.mode === 'gated' && chromium && chromium.ok) return false;
   return g.mode !== 'serp' && profile.pool.usable === 0;
 }
 

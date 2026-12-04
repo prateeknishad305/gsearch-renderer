@@ -1283,17 +1283,25 @@ async function handleSearch(req, res) {
       startedAt + capability.engineBudgetMs(engine, deadlineAt - startedAt - reserve, minSlice),
     );
     if (isGoogleEngine(engine) && capability.googleMode() === 'no') {
-      // Google does not work from this environment: the plain HTTP surface
-      // answers with an interstitial and there is no exit that can serve the
-      // operator. The browser may still have an answer, but it must not take
-      // the whole budget away from the engines that do work here.
+      // Google cannot be reached from this environment at all: the plain HTTP
+      // surface does not answer and there is no exit that can serve it. A
+      // render cannot help either, so it must not take the whole budget away
+      // from the engines that do work here.
+      //
+      // A gated Google is NOT in this case: the browser passes the JavaScript
+      // gate, so the render is the way out and it gets the budget it needs.
       const dead = Math.max(3000, intEnv('LITE_GOOGLE_DEAD_MS', 5000));
       engineDeadline = Math.min(engineDeadline, startedAt + dead);
     }
-    if (dorkMode && engine === 'google_lite') {
+    if (dorkMode && engine === 'google_lite' && remaining.length) {
       // Google honours site: only on the exits that serve the modern surface
       // to a clean IP. The browser path must not starve bing/duckduckgo, which
       // honour the operator without a browser.
+      //
+      // The cap only makes sense when there is somebody to leave the room
+      // for. With no engine left in the chain the browser render needs the
+      // whole budget: a cold render takes longer than this cap, so cutting
+      // it short would fail a request that had nowhere else to go.
       const cap = Math.max(3000, intEnv('LITE_DORK_ENGINE_MS', 8000));
       engineDeadline = Math.min(engineDeadline, startedAt + cap);
     }

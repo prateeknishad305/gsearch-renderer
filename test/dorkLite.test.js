@@ -107,17 +107,52 @@ test('the bing fixture keeps only on-target results after dork filtering', () =>
 
 // --------------------------------------------------------- lite URL surface
 
-test('a dork query uses the modern SERP surface, not the basic-HTML one', () => {
-  const dorkUrl = googleLite
+test('the url builder offers both surfaces and the cheap one is the default', () => {
+  const modernUrl = googleLite
     .buildLiteUrl({ q: 'site:python.org asyncio', hl: 'en', gl: 'us', classic: false })
     .url;
   const basicUrl = googleLite
     .buildLiteUrl({ q: 'asyncio tutorial', hl: 'en', gl: 'us', classic: true })
     .url;
 
-  // gbv=2 is the basic-HTML backend; a dork asks for the modern surface.
-  assert.ok(!dorkUrl.includes('gbv=2'), `dork url must not use gbv=2: ${dorkUrl}`);
-  assert.ok(basicUrl.includes('gbv=2'), 'plain query keeps the cheap basic-HTML surface');
+  // gbv=2 is the basic-HTML backend. It is the cheap surface and it honours
+  // the advanced-search parameters, so every query starts there; the modern
+  // surface is what the escalation asks for when the cheap one does not
+  // honour the operator.
+  assert.ok(!modernUrl.includes('gbv=2'), `the modern surface must not use gbv=2: ${modernUrl}`);
+  assert.ok(basicUrl.includes('gbv=2'), 'the cheap surface uses gbv=2');
+});
+
+test('every query starts on the cheap surface, a dork included', async () => {
+  const googleLite = require('../api/lib/googleLite');
+  const lite = require('../api/lib/lite');
+  const original = googleLite.fetchGoogleLite;
+  const urls = [];
+  googleLite.fetchGoogleLite = async (opts) => {
+    urls.push(opts.url);
+    return {
+      html:
+        '<div class="g"><a href="https://docs.python.org/3/library/asyncio.html">' +
+        '<h3>asyncio</h3></a><cite>https://docs.python.org/3/library/asyncio.html</cite></div>',
+      transport: 'chrome',
+      proxy: null,
+    };
+  };
+  try {
+    await lite.fastLiteSearch({
+      engine: 'google_lite',
+      query: 'site:python.org asyncio',
+      num: 3,
+      deadlineAt: Date.now() + 15000,
+    });
+  } catch (err) {
+    /* the stub only has to answer, the assertions below are about the url */
+  } finally {
+    googleLite.fetchGoogleLite = original;
+  }
+  assert.ok(urls.length >= 1, 'the lite path has to ask for something');
+  assert.match(urls[0], /gbv=2/, `the first attempt must use the cheap surface: ${urls[0]}`);
+  assert.match(urls[0], /as_sitesearch=python\.org/, 'the operator travels as a parameter');
 });
 
 test('the operator travels as a Google parameter and leaves the query string', () => {

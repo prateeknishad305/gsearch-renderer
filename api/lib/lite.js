@@ -903,11 +903,12 @@ async function googleLiteSearch({ engine, query, num, hl, gl, start, tbs, before
     let err = null;
     let exhausted = false;
     let added = 0;
-    // A dork starts on the cheap surface, where the operator travels as
+    // Every query starts on the cheap surface, where the operator travels as
     // as_sitesearch/as_filetype. When that surface does not honour it, the
     // next round asks for the modern surface, and the round after that for a
-    // browser. A plain query stays on the cheap surface.
-    let classic = !dork;
+    // browser. The cheap surface is also the one that survives a datacenter
+    // exit: the modern surface answers those with the JavaScript gate.
+    let classic = true;
     for (let round = 0; round < rounds; round += 1) {
       const lastRound = round === rounds - 1;
       // Respect the request budget. Without this the retry rounds can eat the
