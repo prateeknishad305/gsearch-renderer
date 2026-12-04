@@ -1,5 +1,38 @@
 # Progress
 
+## 2026-12-04 - google_lite answers instead of always falling back
+
+- The environment profile called a Google that answers with the JavaScript
+  gate "dead". The gate is not a dead end: the browser render passes it, and
+  the render is how this codebase reaches Google. A gated Google is the
+  `browser` mode now, and only a Google that does not answer at all is `no`.
+- The dead-environment cap (`LITE_GOOGLE_DEAD_MS`) follows that verdict, so a
+  working render is no longer cut short after 5s and turned into a fallback
+  answer. Before this, `engine=google_lite` answered `bing` with
+  `fallback: true` on every single request. Now the Google answer is the
+  answer.
+- A request that fails fast does not fail fast any more when the browser
+  render is still a path: a gated Google with a working browser is an answer
+  waiting to be rendered, not a reason to answer `NO_ENGINE_AVAILABLE`.
+- The dork cap (`LITE_DORK_ENGINE_MS`) only applies when there is an engine
+  left in the chain to leave the room for. With `fallback=0` the browser
+  render gets the whole budget, because a cold render takes longer than the
+  cap.
+- Every query starts on the cheap basic-HTML surface again. The dork path
+  used the modern surface, which contradicted the code's own comment and
+  upstream, and the cheap surface is the one that survives a datacenter exit.
+
+Verified locally:
+
+- `engine=google_lite` -> `fallback: false`, 4 hits (7s warm, 21s cold)
+- `engine=google_lite&fallback=0` -> `fallback: false`
+- `engine=google_lite` with a `site:` dork -> bing answers in 0.2s with
+  on-target hits. The dork race is at work here: Google cannot honour `site:`
+  from a datacenter exit, the operator-aware engines can
+- `npm test` 300/300 pass
+
+Touched modules: `api/lib/capability.js`, `api/lib/lite.js`, `api/search.js`.
+
 ## 2026-11-22 - Google dork hits land exact and fast
 
 - A display URL of a card is cut short only when it carries an ellipsis. A

@@ -394,11 +394,25 @@ async function runQuery(opts) {
   }
   const google = engine === 'google' || engine === 'google_lite' || engine === 'chrome';
   const url = cfg.url({ q: query, num, start, hl, gl, proxy, tbs, before, after });
-  const navMs = google ? g.navTimeoutMs() : NAV_TIMEOUT_MS;
+  // A render must fit into the engine's slice of the request budget, otherwise
+  // it consumes the whole budget and the remaining engines never run.
+  const remaining = deadlineAt ? Math.max(0, deadlineAt - Date.now()) : Infinity;
+  // A browser render needs a browser: starting one costs seconds, and that
+  // time has to come out of the budget as well. Leaving it out is how a single
+  // render overran the whole request window.
+  const launchAllowance = intEnv('RENDER_LAUNCH_ALLOWANCE_MS', 3000);
+  const navMs = Math.max(
+    1500,
+    Math.min(google ? g.navTimeoutMs() : NAV_TIMEOUT_MS, remaining - launchAllowance),
+  );
+  // The browser checkout has to fit into the same slice: a render that cannot
+  // get a browser in time is worse than no render at all when the request
+  // budget is short. Without a deadline there is no cap to pass on.
+  const checkoutMs = Number.isFinite(remaining) ? Math.max(1000, remaining) : undefined;
   const poolKey = google ? gotoPool.queryKey({ query, hl, gl }) : '';
 
   const exec = async () =>
-    withPage({ proxy, hl, gl, google, navMs, browser }, async (page, context) => {
+    withPage({ proxy, hl, gl, google, navMs, browser, checkoutMs }, async (page, context) => {
       // A race that already has a winner closes the page of the losers: their
       // render would keep a browser slot busy and slow the request down.
       let onAbort = null;
