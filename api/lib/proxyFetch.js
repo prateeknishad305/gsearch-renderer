@@ -1,6 +1,7 @@
 'use strict';
 
 const http = require('http');
+const net = require('net');
 const { URL } = require('url');
 const { splitPool, intEnv, normalizeProxy, setProxyKinds } = require('./proxyPool');
 
@@ -36,6 +37,63 @@ function proxyAuthHeader(u) {
   return `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
 }
 
+// A SOCKS5 proxy cannot answer a CONNECT request -- it answers a SOCKS
+// handshake instead.  A feed that carries both kinds is common, and a check
+// that only speaks HTTP throws the SOCKS entries away even though they are
+// the ones a browser can use.
+function checkSocks5(proxy, timeoutMs, host) {
+  return new Promise((resolve) => {
+    let u;
+    try {
+      u = new URL(proxy);
+    } catch {
+      resolve(false);
+      return;
+    }
+    const port = Number(u.port) || 1080;
+    const target = String(host || 'www.google.com:443');
+    const [hostname, portText] = target.split(':');
+    const targetPort = Number(portText) || 443;
+    const sock = net.connect({ host: u.hostname, port });
+    let stage = 0;
+    let buffer = Buffer.alloc(0);
+    const done = (ok) => {
+      sock.removeAllListeners();
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.on('error', () => done(false));
+    sock.on('timeout', () => done(false));
+    sock.on('close', () => done(false));
+    sock.on('connect', () => {
+      // Greeting: one method, "no authentication".
+      sock.write(Buffer.from([0x05, 0x01, 0x00]));
+    });
+    sock.on('data', (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (stage === 0) {
+        if (buffer.length < 2) return;
+        if (buffer[0] !== 0x05 || buffer[1] !== 0x00) return done(false);
+        buffer = buffer.subarray(2);
+        stage = 1;
+        const hostBytes = Buffer.from(hostname, 'utf8');
+        const request = Buffer.concat([
+          Buffer.from([0x05, 0x01, 0x00, 0x03, hostBytes.length]),
+          hostBytes,
+          Buffer.from([(targetPort >> 8) & 0xff, targetPort & 0xff]),
+        ]);
+        sock.write(request);
+      }
+      if (stage === 1) {
+        if (buffer.length < 2) return;
+        if (buffer[1] !== 0x00) return done(false);
+        done(true);
+      }
+    });
+  });
+}
+
 function checkConnect(proxy, timeoutMs, host) {
   return new Promise((resolve) => {
     let u;
@@ -43,6 +101,10 @@ function checkConnect(proxy, timeoutMs, host) {
       u = new URL(proxy);
     } catch {
       resolve(false);
+      return;
+    }
+    if (/^socks/i.test(u.protocol)) {
+      resolve(checkSocks5(proxy, timeoutMs, host));
       return;
     }
     const req = http.request({
@@ -326,6 +388,7 @@ module.exports = {
   PROXY_FETCH_URL,
   checkProxy,
   checkTarget,
+  checkSocks5,
   downloadList,
   parseJsonFeed,
   refreshLivePool,

@@ -105,3 +105,44 @@ test('an entry without a verdict is left to the name', () => {
   assert.equal(classifyProxy('http://10.0.0.3:8080'), 'datacenter');
   clearProxyKinds();
 });
+
+test('a SOCKS5 proxy is checked with a SOCKS handshake, not with CONNECT', async () => {
+  const net = require('node:net');
+  const { checkSocks5 } = require('../api/lib/proxyFetch');
+  const server = net.createServer((sock) => {
+    sock.once('data', (chunk) => {
+      assert.equal(chunk[0], 0x05);
+      assert.equal(chunk[1], 0x01);
+      sock.write(Buffer.from([0x05, 0x00]));
+      sock.once('data', (request) => {
+        assert.equal(request[0], 0x05);
+        assert.equal(request[1], 0x01);
+        sock.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+      });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  try {
+    const ok = await checkSocks5(`socks5://127.0.0.1:${port}`, 2000, 'www.google.com:443');
+    assert.equal(ok, true);
+  } finally {
+    server.close();
+  }
+});
+
+test('a SOCKS5 proxy that refuses the handshake is not alive', async () => {
+  const net = require('node:net');
+  const { checkSocks5 } = require('../api/lib/proxyFetch');
+  const server = net.createServer((sock) => {
+    sock.once('data', () => sock.write(Buffer.from([0x05, 0xff])));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  try {
+    const ok = await checkSocks5(`socks5://127.0.0.1:${port}`, 2000, 'www.google.com:443');
+    assert.equal(ok, false);
+  } finally {
+    server.close();
+  }
+});
