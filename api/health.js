@@ -55,6 +55,8 @@ module.exports = async (req, res) => {
     node: process.version,
     runtime: runtimeInfo(),
     engines: names(),
+    // What this environment can actually do, as measured.
+    environment: require('./lib/capability').summary(),
     pool: poolInfo(),
     browsers: require('./lib/browserFlavor').listFlavors(),
     browser: browserStats(),
