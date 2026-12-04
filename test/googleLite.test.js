@@ -274,6 +274,17 @@ test('exits that answered with an interstitial are tried last', () => {
   const ordered = exitState.sortByReliability([gated, clean]);
   assert.equal(ordered[0], clean, 'a clean exit must be tried before a gated one');
   assert.equal(exitState.canUse(gated), true, 'a gated exit is still worth retrying');
+  assert.equal(exitState.isGated(gated), true);
+  assert.equal(exitState.isGated(clean), false);
+});
+
+test('a residential exit that is known to be gated does not count as a plain http exit', () => {
+  exitState.reset();
+  const gated = 'http://resi-op-42:secret@127.0.0.1:8899';
+  exitState.note(gated, 'gated');
+  assert.equal(googleLite.httpIsUseful([gated]), false, 'the browser has to go first');
+  exitState.reset();
+  assert.equal(googleLite.httpIsUseful([gated]), true, 'an exit that has not answered yet is still worth a try');
 });
 
 test('an authenticated socks5 entry keeps its scheme until the chromium boundary', () => {

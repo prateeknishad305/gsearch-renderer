@@ -2,7 +2,7 @@
 
 const { test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
-const { chooseSource, detectPlatform, resetLaunchCache, isServerless, mergeArgs, SERVERLESS_ARGS } = require('../api/lib/chromium');
+const { chooseSource, detectPlatform, resetLaunchCache, isServerless, isTermux, mergeArgs, SERVERLESS_ARGS } = require('../api/lib/chromium');
 
 const KEYS = [
   'VERCEL',
@@ -12,6 +12,7 @@ const KEYS = [
   'FLY_APP_NAME',
   'CHROMIUM_SOURCE',
   'CHROMIUM_PATH',
+  'PREFIX',
 ];
 const saved = {};
 
@@ -78,4 +79,20 @@ test('detectPlatform maps known host env vars', () => {
   delete process.env.RENDER;
   process.env.VERCEL = '1';
   assert.equal(detectPlatform(), 'vercel');
+});
+
+test('isTermux is false without a Termux prefix', () => {
+  assert.equal(isTermux(), false);
+  process.env.PREFIX = '/usr';
+  assert.equal(isTermux(), false);
+});
+
+test('isTermux is true for a Termux prefix', () => {
+  process.env.PREFIX = '/data/data/com.termux/files/usr';
+  assert.equal(isTermux(), true);
+});
+
+test('detectPlatform reports termux', () => {
+  process.env.PREFIX = '/data/data/com.termux/files/usr';
+  assert.equal(detectPlatform(), 'termux');
 });
