@@ -9,13 +9,22 @@
 // "blocked" and slow. Exits are labelled once and reused for a while.
 //
 // kinds:
-//   'tunnel' - CONNECT works, the exit can reach https targets
-//   'plain'  - only absolute-URI plain HTTP works, so it cannot reach https
-//   'gated'  - the tunnel works but the exit got an interstitial
-//   'dead'   - the exit does not answer at all
+//   'tunnel'  - CONNECT works, the exit can reach https targets
+//   'plain'   - only absolute-URI plain HTTP works, so it cannot reach https
+//   'gated'   - the tunnel works but the exit got an interstitial
+//   'captcha' - Google served this exit a challenge, it has to cool down
+//   'abuse'   - Google served this exit the "unusual traffic" page
+//   'dead'    - the exit does not answer at all
 
 const TTL_OK = 10 * 60 * 1000;
 const TTL_BAD = 5 * 60 * 1000;
+// A captcha or an abuse page says more about the exit than a broken
+// connection does: the exit is reachable and Google is suspicious of it, so
+// it needs a longer cooldown before it is used again.
+const TTL_BLOCKED = Math.max(
+  60000,
+  parseInt(process.env.EXIT_BLOCK_TTL_MS, 10) || 20 * 60 * 1000,
+);
 
 const states = new Map();
 
@@ -37,7 +46,7 @@ function note(proxy, kind) {
 function get(proxy) {
   const s = states.get(identity(proxy));
   if (!s) return null;
-  const ttl = s.kind === 'dead' ? TTL_BAD : TTL_OK;
+  const ttl = ttlFor(s.kind);
   if (Date.now() - s.at > ttl) {
     states.delete(identity(proxy));
     return null;
@@ -45,9 +54,16 @@ function get(proxy) {
   return s;
 }
 
+function ttlFor(kind) {
+  if (kind === 'dead') return TTL_BAD;
+  if (kind === 'captcha' || kind === 'abuse') return TTL_BLOCKED;
+  return TTL_OK;
+}
+
 // Unknown exits are allowed one probe; known-bad exits are skipped outright.
 // A 'gated' exit still works, it just answered with an interstitial, so it
-// stays usable.
+// stays usable. A 'captcha' or an 'abuse' exit is skipped until it cooled
+// down: asking the same exit again only produces another challenge.
 function canUse(proxy) {
   const s = get(proxy);
   if (!s) return true;
@@ -107,4 +123,6 @@ module.exports = {
   identity,
   TTL_OK,
   TTL_BAD,
+  TTL_BLOCKED,
+  ttlFor,
 };

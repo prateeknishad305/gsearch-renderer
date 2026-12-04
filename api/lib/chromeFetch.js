@@ -211,7 +211,7 @@ function hasHits(html, engine) {
   return /<h3/i.test(html) || /<cite/i.test(html);
 }
 
-async function fetchHtml(url, { proxy, timeoutMs, engine, allowDirect = true, browser, deadlineAt = 0 } = {}) {
+async function fetchHtml(url, { proxy, timeoutMs, checkoutMs, signal, engine, allowDirect = true, browser, deadlineAt = 0 } = {}) {
   if (!fetchOn()) {
     const e = new Error('chrome fetch off');
     e.code = 'SKIP';
@@ -224,7 +224,11 @@ async function fetchHtml(url, { proxy, timeoutMs, engine, allowDirect = true, br
     e.code = 'NO_PROXY';
     throw e;
   }
-  const timeout = Math.max(8000, timeoutMs || intEnv('CHROME_FETCH_MS', 8000));
+  // An explicit timeout wins over the default: the caller clamps it to the
+  // request budget, and a hard floor here would silently overrun it.
+  const timeout = timeoutMs
+    ? Math.max(800, timeoutMs)
+    : Math.max(800, intEnv('CHROME_FETCH_MS', 8000));
   const site = siteOf(engine);
   // The encrypted links are resolved after the render, so the outer timeout
   // has to cover the navigation and the redirect resolution together.
@@ -236,7 +240,7 @@ async function fetchHtml(url, { proxy, timeoutMs, engine, allowDirect = true, br
     ? Math.max(timeout + 2000, deadlineAt - Date.now() - 500)
     : timeout + gotoBudget + 6000;
   const r = await withPage(
-    { proxy, google: site === 'google', hl: 'en', gl: 'us', navMs: timeout, browser },
+    { proxy, google: site === 'google', hl: 'en', gl: 'us', navMs: timeout, checkoutMs, signal, browser },
     async (page, context) => {
       if (site === 'google') {
         await context.addCookies(g.cookiesFor()).catch(() => {});
