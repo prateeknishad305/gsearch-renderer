@@ -668,10 +668,6 @@ async function fetchViaChrome(url, proxies, timeoutMs, options = {}) {
 // straight to the browser. LITE_GOOGLE_HTTP=1 forces the HTTP path,
 // LITE_GOOGLE_HTTP=0 forces the browser.
 //
-// A dork can use the plain-HTTP path too: the operator is sent as Google's
-// advanced-search parameter instead of inside the query string, and the
-// caller checks every hit against the operator, so a surface that ignores it
-// is detected and escalated to the modern one.
 // Every exit is a datacenter IP: Google serves those a degraded SERP without
 // operator support, so a dork cannot be answered through them.
 function exitsAreDatacenter(proxies) {
@@ -709,17 +705,26 @@ function dorkObstacle(proxies) {
   return '';
 }
 
-function httpIsUseful(proxies, dork) {
+// True when the plain-HTTP transport can serve a SERP from this pool.
+//
+// An exit that has already answered with the JS shell is known to be gated,
+// so it does not count: a pool whose only residential exit is gated is a
+// pool without a usable plain-HTTP exit, and the browser should go first
+// instead of paying for the same refused race on every page.
+function httpIsUseful(proxies) {
   const mode = String(process.env.LITE_GOOGLE_HTTP || 'auto').toLowerCase();
   if (mode === '0') return false;
-  // A dork is worth a plain-HTTP round: the operator travels as Google's
-  // advanced-search parameter (as_sitesearch/as_filetype), which the cheap
-  // surface can honour. When it does not, the caller notices that every hit
-  // is off target and escalates to the modern surface.
+  // The operator travels as Google's advanced-search parameter
+  // (as_sitesearch/as_filetype), which the cheap surface can honour, so a
+  // dork is served by the same ladder as a plain query.
   if (mode === '1') return true;
   try {
     const { partitionPool } = require('./proxyPool');
-    return partitionPool(proxies || []).residential.length > 0;
+    const residential = partitionPool(proxies || []).residential;
+    return residential.some((proxy) => {
+      const state = exitState.get(proxy);
+      return !state || state.kind !== 'gated';
+    });
   } catch {
     return true;
   }
@@ -802,10 +807,16 @@ async function fetchGoogleLite({
   } else if (prefer === 'chrome') {
     attempts = allowChrome ? [chromeAttempt] : [];
   } else if (prefer === 'proxy') {
-    attempts = [exitsAttempt].concat(allowDirect ? [directAttempt] : []);
-  } else if (!httpIsUseful(proxies, dork)) {
-    // No residential exit: plain HTTP gets an interstitial from Google, so do
-    // not spend a race on it. Go to the browser straight away.
+    // The pin is only worth keeping while the exit behind it is still good.
+    // An exit that answered with the JS shell is known to be gated, so the
+    // next page goes to the browser instead of racing the same refused exit.
+    const pinned = proxies.find((p) => exitState.canUse(p) && !exitState.isGated(p));
+    attempts = pinned
+      ? [exitsAttempt].concat(allowDirect ? [directAttempt] : [])
+      : (allowChrome ? [chromeAttempt] : [exitsAttempt]);
+  } else if (!httpIsUseful(proxies)) {
+    // No residential exit: plain HTTP cannot work, so do not spend a race on
+    // it. Go to the browser straight away.
     attempts = allowChrome ? [chromeAttempt] : [];
   } else {
     attempts = (allowDirect ? [directAttempt] : []).concat([exitsAttempt]);
