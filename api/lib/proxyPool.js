@@ -468,8 +468,8 @@ function poolInfo() {
   if (userPool.length) source = 'user';
   else if (process.env.PROXY_SERVER !== undefined) source = String(process.env.PROXY_SERVER || '').trim() ? 'env' : 'none';
   else if (String(process.env.PROXY_POOL || '').trim()) source = 'env';
-  else if (fetcher && fetcher.alive) source = 'live';
   else if (filePool().length) source = 'file';
+  else if (fetcher && fetcher.alive) source = 'live';
   return {
     pool_size: pool.length,
     shard_total: total,
