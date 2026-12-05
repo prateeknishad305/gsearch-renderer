@@ -3,7 +3,7 @@
 const http = require('http');
 const net = require('net');
 const { URL } = require('url');
-const { splitPool, intEnv, normalizeProxy, setProxyKinds } = require('./proxyPool');
+const { splitPool, intEnv, normalizeProxy, setProxyKinds, setProxySchemes, setVerifiedProxies, markProxyScheme } = require('./proxyPool');
 
 const PROXY_FETCH_URL = 'https://etherealproxyfetch.onrender.com/live.txt';
 
@@ -47,7 +47,7 @@ function checkSocks5(proxy, timeoutMs, host) {
     try {
       u = new URL(proxy);
     } catch {
-      resolve(false);
+      resolve('refused');
       return;
     }
     const port = Number(u.port) || 1080;
@@ -63,9 +63,9 @@ function checkSocks5(proxy, timeoutMs, host) {
       resolve(ok);
     };
     sock.setTimeout(timeoutMs);
-    sock.on('error', () => done(false));
-    sock.on('timeout', () => done(false));
-    sock.on('close', () => done(false));
+    sock.on('error', () => done('refused'));
+    sock.on('timeout', () => done('timeout'));
+    sock.on('close', () => done('refused'));
     sock.on('connect', () => {
       // Greeting: one method, "no authentication".
       sock.write(Buffer.from([0x05, 0x01, 0x00]));
@@ -74,7 +74,7 @@ function checkSocks5(proxy, timeoutMs, host) {
       buffer = Buffer.concat([buffer, chunk]);
       if (stage === 0) {
         if (buffer.length < 2) return;
-        if (buffer[0] !== 0x05 || buffer[1] !== 0x00) return done(false);
+        if (buffer[0] !== 0x05 || buffer[1] !== 0x00) return done('refused');
         buffer = buffer.subarray(2);
         stage = 1;
         const hostBytes = Buffer.from(hostname, 'utf8');
@@ -87,8 +87,8 @@ function checkSocks5(proxy, timeoutMs, host) {
       }
       if (stage === 1) {
         if (buffer.length < 2) return;
-        if (buffer[1] !== 0x00) return done(false);
-        done(true);
+        if (buffer[1] !== 0x00) return done('refused');
+        done('ok');
       }
     });
   });
@@ -100,7 +100,7 @@ function checkConnect(proxy, timeoutMs, host) {
     try {
       u = new URL(proxy);
     } catch {
-      resolve(false);
+      resolve('refused');
       return;
     }
     if (/^socks/i.test(u.protocol)) {
@@ -130,10 +130,10 @@ function checkConnect(proxy, timeoutMs, host) {
     };
     req.on('connect', (res, socket) => {
       if (socket) socket.destroy();
-      done(res.statusCode === 200);
+      done(res.statusCode === 200 ? 'ok' : 'refused');
     });
-    req.on('timeout', () => done(false));
-    req.on('error', () => done(false));
+    req.on('timeout', () => done('timeout'));
+    req.on('error', () => done('refused'));
     req.end();
   });
 }
@@ -144,7 +144,7 @@ function checkHttpGet(proxy, timeoutMs) {
     try {
       u = new URL(proxy);
     } catch {
-      resolve(false);
+      resolve('refused');
       return;
     }
     const headers = { Host: 'example.com' };
@@ -167,10 +167,10 @@ function checkHttpGet(proxy, timeoutMs) {
       // 407 (auth rejected), 403 and 404 mean the exit can never serve a
       // request. Counting them as alive used to fill the pool with exits that
       // failed on every single use.
-      done(res.statusCode >= 200 && res.statusCode < 400);
+      done(res.statusCode >= 200 && res.statusCode < 400 ? 'ok' : 'refused');
     });
-    req.on('timeout', () => done(false));
-    req.on('error', () => done(false));
+    req.on('timeout', () => done('timeout'));
+    req.on('error', () => done('refused'));
     req.end();
   });
 }
@@ -186,13 +186,34 @@ async function checkProxy(proxy, timeoutMs, opts = {}) {
   const t = timeoutMs || intEnv('PROXY_CHECK_MS', 4000);
   const exitState = require('./exitState');
   const target = String(opts.target || '').trim();
-  if (await checkConnect(proxy, t, target || undefined)) {
+  if (/^socks/i.test(schemeOf(proxy))) markProxyScheme(proxy, 'socks5');
+  const tunnel = await checkConnect(proxy, t, target || undefined);
+  if (tunnel === 'ok') {
     exitState.note(proxy, 'tunnel');
     return true;
   }
-  const plainOk = await checkHttpGet(proxy, t);
-  exitState.note(proxy, plainOk ? 'plain' : 'dead');
-  return plainOk;
+  const plain = await checkHttpGet(proxy, t);
+  if (plain === 'ok') {
+    exitState.note(proxy, 'plain');
+    return true;
+  }
+  // A timeout is not a dead exit: the exit answered too late for the probe,
+  // and residential exits routinely need more than the probe budget. They
+  // stay in the pool as slow exits.
+  if (tunnel === 'timeout' || plain === 'timeout') {
+    exitState.note(proxy, 'slow');
+    return true;
+  }
+  exitState.note(proxy, 'dead');
+  return false;
+}
+
+function schemeOf(proxy) {
+  try {
+    return new URL(String(proxy || '')).protocol;
+  } catch {
+    return '';
+  }
 }
 
 // Optional: only keep exits that can tunnel to the real target. This is the
@@ -255,6 +276,8 @@ function parseJsonFeed(raw) {
 
   const list = [];
   const kinds = new Map();
+  const schemes = new Map();
+  const verified = [];
   for (const entry of entries) {
     const raw_line = typeof entry === 'string'
       ? entry
@@ -266,10 +289,13 @@ function parseJsonFeed(raw) {
     if (entry && typeof entry === 'object') {
       if (entry.residential === true) kinds.set(proxy, 'residential');
       else if (entry.residential === false) kinds.set(proxy, 'datacenter');
+      const scheme = String(entry.scheme || '').toLowerCase();
+      if (scheme) schemes.set(proxy, scheme);
+      if (entry.google_ok === true && entry.usable !== false) verified.push(proxy);
     }
   }
   if (!list.length) return null;
-  return { list, kinds };
+  return { list, kinds, schemes, verified };
 }
 
 async function downloadList(force) {
@@ -287,11 +313,15 @@ async function downloadList(force) {
     const parsed = parseJsonFeed(raw);
     if (parsed) {
       setProxyKinds(parsed.kinds);
+      setProxySchemes(parsed.schemes);
+      setVerifiedProxies(parsed.verified);
       listCache = { at: Date.now(), list: parsed.list };
       return parsed.list.slice();
     }
     const list = splitPool(raw);
     setProxyKinds(new Map());
+    setProxySchemes(new Map());
+    setVerifiedProxies([]);
     if (list.length) listCache = { at: Date.now(), list };
     return list;
   } finally {

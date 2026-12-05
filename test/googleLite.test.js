@@ -281,7 +281,7 @@ test('exits that answered with an interstitial are tried last', () => {
 test('a residential exit that is known to be gated does not count as a plain http exit', () => {
   exitState.reset();
   const gated = 'http://resi-op-42:secret@127.0.0.1:8899';
-  exitState.note(gated, 'gated');
+  exitState.note(gated, 'gated', 'http');
   assert.equal(googleLite.httpIsUseful([gated]), false, 'the browser has to go first');
   exitState.reset();
   assert.equal(googleLite.httpIsUseful([gated]), true, 'an exit that has not answered yet is still worth a try');

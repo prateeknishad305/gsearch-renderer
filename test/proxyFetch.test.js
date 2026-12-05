@@ -3,11 +3,28 @@
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { PROXY_FETCH_URL, getLivePool, setLivePoolForTests, fetcherInfo, parseJsonFeed } = require('../api/lib/proxyFetch');
-const { getProxyPool, splitPool, setUserProxies, clearUserProxies, classifyProxy, setProxyKinds, clearProxyKinds } = require('../api/lib/proxyPool');
+const {
+  getProxyPool,
+  splitPool,
+  setUserProxies,
+  clearUserProxies,
+  classifyProxy,
+  setProxyKinds,
+  clearProxyKinds,
+  setProxySchemes,
+  clearProxySchemes,
+  proxyScheme,
+  isSocksProxy,
+  setVerifiedProxies,
+  clearVerifiedProxies,
+  isVerifiedProxy,
+} = require('../api/lib/proxyPool');
 
 after(() => {
   setLivePoolForTests([]);
   clearUserProxies();
+  clearProxySchemes();
+  clearVerifiedProxies();
 });
 
 test('hardcoded proxy fetcher URL is internal only', () => {
@@ -106,6 +123,46 @@ test('an entry without a verdict is left to the name', () => {
   clearProxyKinds();
 });
 
+test('the scheme of a feed entry travels with the pool', () => {
+  const parsed = parseJsonFeed(JSON.stringify({
+    proxies: [
+      { proxy_url: 'socks5://10.0.0.4:1080', scheme: 'socks5' },
+      { proxy_url: 'http://10.0.0.5:8080', scheme: 'http' },
+    ],
+  }));
+  setProxySchemes(parsed.schemes);
+  assert.equal(proxyScheme('socks5://10.0.0.4:1080'), 'socks5');
+  assert.equal(isSocksProxy('socks5://10.0.0.4:1080'), true);
+  assert.equal(isSocksProxy('http://10.0.0.5:8080'), false);
+  clearProxySchemes();
+  assert.equal(proxyScheme('socks5://10.0.0.4:1080'), null);
+});
+
+test('an exit the feed verified against Google is known to work', () => {
+  const parsed = parseJsonFeed(JSON.stringify({
+    proxies: [
+      { proxy_url: 'http://10.0.0.6:8080', google_ok: true, usable: true },
+      { proxy_url: 'http://10.0.0.7:8080', google_ok: false, usable: true },
+    ],
+  }));
+  setVerifiedProxies(parsed.verified);
+  assert.equal(isVerifiedProxy('http://10.0.0.6:8080'), true);
+  assert.equal(isVerifiedProxy('http://10.0.0.7:8080'), false);
+  clearVerifiedProxies();
+  assert.equal(isVerifiedProxy('http://10.0.0.6:8080'), false);
+});
+
+test('a SOCKS5 exit the feed published is not dialled as an HTTP proxy', () => {
+  const parsed = parseJsonFeed(JSON.stringify({
+    proxies: [{ proxy_url: 'socks5://10.0.0.8:1080', scheme: 'socks5' }],
+  }));
+  setProxySchemes(parsed.schemes);
+  const { preferHttp } = require('../api/lib/google');
+  assert.equal(preferHttp('socks5://10.0.0.8:1080'), 'socks5://10.0.0.8:1080');
+  clearProxySchemes();
+  assert.equal(preferHttp('socks5://10.0.0.8:1080'), 'http://10.0.0.8:1080');
+});
+
 test('a SOCKS5 proxy is checked with a SOCKS handshake, not with CONNECT', async () => {
   const net = require('node:net');
   const { checkSocks5 } = require('../api/lib/proxyFetch');
@@ -125,7 +182,7 @@ test('a SOCKS5 proxy is checked with a SOCKS handshake, not with CONNECT', async
   const port = server.address().port;
   try {
     const ok = await checkSocks5(`socks5://127.0.0.1:${port}`, 2000, 'www.google.com:443');
-    assert.equal(ok, true);
+    assert.equal(ok, 'ok');
   } finally {
     server.close();
   }
@@ -141,7 +198,7 @@ test('a SOCKS5 proxy that refuses the handshake is not alive', async () => {
   const port = server.address().port;
   try {
     const ok = await checkSocks5(`socks5://127.0.0.1:${port}`, 2000, 'www.google.com:443');
-    assert.equal(ok, false);
+    assert.equal(ok, 'refused');
   } finally {
     server.close();
   }

@@ -1,5 +1,416 @@
 # Progress
 
+## 2026-12-05 - The renderer stays on the consented line, and reads the page when it is done
+
+- The free lists are gone. The pool is built from the collector's line
+  report, one line for every consented device that is online, and every
+  Google request goes through it. A request that went out on the host's own
+  address was the one request Google always refuses, so when the filters
+  (reputation, cooldown) left the pool empty the renderer used the host
+  address anyway. Now the pool wins: the configured exits are used even
+  when the filters would have emptied it, and nothing goes out directly
+  while a pool is configured.
+
+- The page was read too early. The first heading appeared while the list was
+  still growing, so a search that had eight results on the page was read as
+  one or two. The list is now waited for until it stops growing: a minimum
+  of results (`GOOGLE_READY_MIN`, 3) has to be there before the page is
+  read, and the list is then given a moment to settle
+  (`GOOGLE_SETTLE_QUIET_MS`, 800 ms).
+
+- Live, through the deployed collector, the deployed agent and the deployed
+  bridge, five searches in a row answered with three to eight results each
+  in 4.7 s to 20 s. Every checkout went through the consented bridge and
+  none of them went out directly.
+
+Touched endpoints: `GET /api/search` (exit pool).
+
+## 2026-12-05 - The exits that die are now skipped in seconds, and a line comes back by itself
+
+- The free list exits kept dying, and every death cost the whole navigation
+  budget: the exit was marked verified, so the renderer skipped the reachability
+  probe and waited 45 seconds for a page that never came. The probe now runs
+  before every render of an exit that has not answered recently, and it asks
+  the port only — a proxy that accepts a connection is alive, a proxy whose
+  port is gone is dropped in 2.5 seconds instead of 45. A live search answered
+  with 6 hits after the change.
+
+- An exit that keeps failing is now left alone for longer and longer: the
+  first failure waits out one cooldown, the next one waits out twice as long,
+  up to half an hour. An exit that answers again starts at the first cooldown
+  again, so a line that comes back is used right away.
+
+- A line of a device is now kept alive by the device itself. A keeper starts
+  the agent and starts it again when it ends, and an installer puts that
+  keeper under systemd, so a sleeping phone, a closed laptop lid or a reboot
+  no longer takes the exit down for the night. The collector serves the agent,
+  the keeper and the installer, so a device is set up with one command. The
+  feed already knows the next free operator slot (`op-44`).
+
+- Verified: the resi-fetcher suite — 280 passed; the collector serves the
+  keeper and the installer; the renderer suite — 272 passed; a live Google
+  search through the pool returned 6 hits.
+
+Touched endpoints: `GET /api/search` (exit pool).
+
+Touched modules: `resi-fetcher/resi-agent-keeper.py`,
+`resi-fetcher/install-agent-service.py`, `resi-fetcher/resi-agent.service`,
+`resi-fetcher/resi-collector.py`, `resi-fetcher/deploy/Dockerfile`
+(outside this repository).
+
+## 2026-12-05 - Ten residential exits, verified one by one
+
+- The screened pool held twenty-five clean addresses, but only six of them
+  answered Google with real hits. The rest of the screened pool was asked
+  again, one at a time, with a patient budget (a slow proxy that needs forty
+  seconds is slow, not dead) and the answers were written down. Ten exits
+  now answer Google with hits: two of them are our own lines, the home line
+  and the group line, the other eight are consumer addresses that no
+  reputation database knows as a proxy.
+
+- Two exits that were the fastest earlier stopped answering within the hour.
+  They are open proxies on consumer networks, so the port is known as a proxy
+  and Google closes them after a few searches. The handover now takes the
+  newest answer for each exit instead of the best answer it ever had, so an
+  exit that died sinks instead of pretending to be alive.
+
+- The pool builder read the screened list as one JSON document while the
+  screen writes one record per line, so the clean filter never matched and
+  the clean winners were never put in front. The reader now takes both
+  shapes, and the clean winners are the first entries of the pool again.
+
+- Verified: a live Google search through the pool returned 5 hits; every exit
+  of the delivered list was asked for Google itself — the eight clean
+  addresses answered with 6 to 9 hits each, the home line with 8.
+
+- The class filter fell back to the whole pool when no exit of the wanted
+  class was known yet, so the renderer tried addresses that were never
+  screened. It now falls back to the exits it has not looked at yet, and a
+  known shared or hosting address is never used as a fallback.
+
+- The clean exits need forty to seventy seconds to load a Google page, and
+  the renderer gave them fifteen. The navigation budget is now forty-five
+  seconds, and the pool keeps only the addresses of the wanted classes: the
+  live search answered with 4 hits after the change, and the suite is green
+  at 270 tests.
+
+Touched endpoints: `GET /api/search` (exit pool).
+
+Touched modules: `resi-fetcher` (outside this repository, unchanged),
+`/tmp/opencode/build_resi_pool.js`, `/tmp/opencode/write_handover2.js`.
+
+## 2026-12-05 - A line that stopped answering is opened again, and the feed kept its whole setting
+
+- The agent that carries a home line waited on a tunnel that the collector had
+  already dropped: a half open connection does not raise, it only stops
+  answering, so the line stayed dark for seventeen minutes. A watch now runs
+  beside the tunnel — when the collector has been quiet for two and a half
+  minutes and no session is running, the tunnel is closed and the line is
+  opened again. A busy session is never mistaken for a dead line.
+
+- The fix had to travel to the devices: the agent is downloaded from the
+  collector, so the collector was deployed again with the new commit and the
+  agent a device downloads now carries the watch.
+
+- The environment of the feed on Render is written by an endpoint that
+  replaces the set, so writing one variable took the other forty-two with
+  it. The device endpoints were gone, the source fell back to the default one
+  and the feed published no lines at all. The whole set now lives in one list
+  and is written in one call, so a change can never leave the feed half
+  configured.
+
+- Verified: the resi-fetcher suite — 280 passed before the watch, the agent
+  tests — 32 passed after it; the collector came back with both lines
+  (`"lines": ["op-42", "op-43"]`); the feed published the exit api of the home
+  line again (`GET /exits.txt` → the op-43 line); a Google render through the
+  pool returned 4 hits in 15.7s.
+
+Touched endpoints: `GET /exits.txt` (feed), `GET /ips` (feed),
+`GET /api/search` (exit pool).
+
+Touched modules: `resi-fetcher/resi-agent.py` (outside this repository).
+
+## 2026-12-05 - The home line stays up, and the feed tells the lines apart
+
+- The agent that carries the home line died the first time a session ended:
+  it asked the websocket stream to shut down, which a stream cannot do, and
+  the exception took the whole line down. The close is now asked of whatever
+  the object knows how to do, so a session that ends leaves the line alive.
+  Without this the home line would drop every few minutes.
+
+- The feed held the exit api of the collector under one name, so the lines of
+  the operators collapsed into a single entry and only one exit address was
+  published. The operator is part of the name of an exit api now: every line
+  is published on its own, with the address it leaves from. The home line is
+  published with `223.188.46.137`, the address of the home connection.
+
+- The deployed feed was still speaking to the collector as if it were a
+  proxy, so the probe of the device line failed and no device line was ever
+  published. It speaks the exit api now, and the probe answers in under a
+  second.
+
+- Verified: the resi-fetcher suite — **280 passed**; a Google render pinned
+  to the home line returned 10 hits in 19.6s; the probe of the line answered
+  with the exit address in 0.9s.
+
+Touched endpoints: `GET /exits.txt` (feed), `GET /api/search` (exit pool).
+
+Touched modules: `resi-fetcher/resi-agent.py`, `resi-fetcher/resi/storage.py`
+(outside this repository).
+
+## 2026-12-05 - The pool holds only the addresses a home line has
+
+- The home address (`223.188.46.137`, Airtel mobile, clean) is what a
+  residential exit is supposed to look like: an address of a consumer or a
+  mobile network that no database knows as a proxy. The pool was full of the
+  other kind: a public list of open proxies on consumer networks, and every
+  database knows those addresses as proxies. So the whole pool was screened
+  the same way the home address was screened: every exit was asked for the
+  address it leaves from, and the address was looked up in one batch per
+  hundred addresses.
+
+- The screen found 59 exits of the first 60 it looked at: 22 clean, 7 mobile,
+  27 shared, 3 hosting. `EXIT_REPUTATION_CLASS=clean,mobile` now keeps only
+  the addresses that are worth the same as the home address, and the filter
+  is dropped when no such exit is known, so the renderer is never left
+  without an exit.
+
+- The exits that survived the screen were rendered against a real Google
+  result page: 11 of 25 answered with organic hits the first time, 5 of them
+  the second time. The free list burns out in minutes even when the address
+  is clean, because the port is known as a proxy. The home line does not burn
+  out, because nothing else uses it.
+
+- The supervisor keeps its own files for the check it runs every five
+  minutes, so a manual check does not throw its result away, and the pool
+  file is rebuilt after every pass: the two pinned lines first (home, server),
+  then the clean exits that answered, then the rest.
+
+- Verified: `npm test` — **269 passed**; a live Google search returned 9 hits
+  in 37s through the screened pool; `GET /api/stats` shows
+  `exit_reputation` with 22 clean, 7 mobile, 27 shared and 3 hosting
+  addresses, and `exit_order` with 25 exits.
+
+Touched endpoints: `GET /api/search` (exit pool), `GET /api/stats`
+(`exit_reputation`, `exit_order`).
+
+Touched modules: `api/lib/exitReputation.js`, `api/lib/exitOrder.js`.
+
+## 2026-12-05 - The home line has its own slot, and the lines are told apart
+
+- The operator line `op-42` was running on this server, so the exit it
+  carried was the server address (`8.215.5.47`, a hosting address that
+  Google blocks). The home line now has its own slot, `op-43`: the device
+  list of the deployed feed carries it, the digest registry the collector
+  reads carries its digests, and the collector answers with both lines in
+  `lines`. A check of the home address (`223.188.46.137`, Airtel mobile)
+  says it is a clean address: not a proxy, not a hosting address, mobile
+  network, risk score 0.
+
+- The local bridge can now be asked for one line by name. A request that
+  carries the operator id and the password of a line is carried by that
+  line, so the home line and the server line are two separate exits instead
+  of one pool that is spread over both at random. The pool file starts with
+  the two pinned lines:
+  `http://op-43:...@127.0.0.1:8897` (home) and `http://op-42:...@127.0.0.1:8897`
+  (server).
+
+- Two lines of one relay are two exits everywhere now. The key of an exit
+  carries the user of the proxy URL as well as the host, so a failure of the
+  home line is not remembered as a failure of the server line, and the
+  reputation of the address behind one line does not decide the order of
+  the other.
+
+- Verified: `npm test` — **267 passed**; the collector answers with
+  `lines: ["op-42", "op-43"]`; a Google render through the pinned relay
+  line returned 5 hits in 29.8s and a render through a free exit returned
+  8 hits in 19.2s.
+
+Touched endpoints: `GET /api/search` (exit pool).
+
+Touched modules: `api/lib/exitState.js`, `api/lib/google.js`,
+`resi-fetcher/resi-proxy-client.py` (bridge, outside this repository).
+
+## 2026-12-05 - The exits are screened by the reputation of their address
+
+- The kind of an exit was taken from the name of the pool it came from. A
+  list of "residential" proxies is a list of addresses that the reputation
+  databases already know as proxies, and a check of the addresses of the
+  pool showed it: of 24 exits, 16 were known proxies, 3 hosting addresses
+  and only 5 were clean or mobile addresses. `api/lib/exitReputation.js`
+  asks every exit for the address it leaves from, looks that address up in a
+  reputation database (one batch request for all of them) and remembers the
+  verdict for hours.
+
+- The exit that serves a Google search is now chosen by the state of the
+  exit, the reputation of its address and the order of the pool. The exits
+  whose address is clean or a mobile network are tried first, the known
+  proxies come after them, the hosting addresses come last. `api/lib/exitOrder.js`
+  holds that order so the request path and `GET /api/stats` read the same
+  one; the stats endpoint answers with `exit_order` (the order the exits are
+  tried in) and `exit_reputation` (the verdict of every address that was
+  checked).
+
+- A client can now pin one exit for a whole walk through Google with
+  `?session=<id>`. Every query that carries the same session id is served
+  from the same address, the way a residential network keeps one address for
+  one session, and the exit is released the moment it fails. Without a
+  session id the exit is still remembered per query.
+
+- Verified: `npm test` — **266 passed**; live: the pool of 67 exits was
+  screened, the order put the mobile and clean addresses in front, and a
+  search was served by the first exit of that order (6 hits in 12s).
+
+Touched endpoints: `GET /api/search` (`session`), `GET /api/stats`
+(`exit_order`, `exit_reputation`).
+
+Touched modules: `api/lib/exitReputation.js` (new), `api/lib/exitOrder.js`
+(new), `api/search.js`, `api/stats.js`.
+
+## 2026-12-05 - The ten fastest exits that really answer Google
+
+- A residential exit is only worth having when a browser can read a real
+  result page through it. `RESIDENTIAL_EXITS.md` now carries the ten fastest
+  exits that were measured rendering a live Google result page, each with its
+  country, ISP, bare proxy handshake time, full Google round trip and the
+  number of hits it returned. `RESIDENTIAL_EXITS.txt` and
+  `residential_top10.txt` carry the same list in plain form for scripts.
+
+- The measurement is a headless browser render, not a `curl`. Every one of
+  these exits answers plain `curl` with Google's JavaScript shell (about
+  94 kB, no result links), so a bare HTTP probe cannot tell a working exit
+  from a dead one. The check renders `https://www.google.com/search` and
+  counts the result links.
+
+- The full residential pool was checked end to end: 123 candidates, 15 of
+  them answered a real Google result page in the same pass, and those 15 are
+  the pool. `residential_google_pool.txt` holds the merged list of every exit
+  that answered, newest first, so a short pass can never shrink it.
+  `residential_mixed_pool.txt` puts the operator relay line in front of the
+  checked exits and is what the renderer reads.
+
+- The renderer is live on port 3011 against that pool and returns hits
+  through it: `GET /api/search?q=weather+forecast+today&engine=google` gave
+  9 results with `source: render`, `browser: chromium` and the exit that
+  served them.
+
+- The truth about these exits: their ASN is a consumer ISP (Turk Telekom,
+  Globe Telecom, AT&T, Airtel, Bharti, T-Mobile, Vodafone, Cox, Charter),
+  but the address is a shared public proxy, so Google blocks it after a few
+  searches and the pool has to be re-checked. The supervisor does that every
+  few minutes and the renderer rotates exits. A home line that only we use is
+  the only exit that does not die; `HOME_EXIT.md` has the one command that
+  joins one.
+
+Touched endpoints: `GET /api/search` (exit pool), `GET /api/stats`
+(`exit_state`).
+
+## 2026-12-04 - The residential exits serve Google, and the pool is checked for it
+
+- The probe of an exit no longer throws away a slow residential exit. A probe
+  that timed out is remembered as `slow`, not as `dead` (`api/lib/proxyFetch.js`:
+  `checkConnect`, `checkHttpGet` and `checkSocks5` answer `ok`, `timeout` or
+  `refused` instead of a boolean). The exit stays in the pool, and the second,
+  slower probe of the Google path (`api/lib/google.js`: `probeOnce` and
+  `probeProxy`) only runs when the first one timed out.
+- The exit memory now has a scope per transport (`api/lib/exitState.js`):
+  `default` holds the facts about the exit itself (no CONNECT support),
+  `http` holds the verdict of the plain-HTTP transport and `browser` holds the
+  verdict of the render. An exit that refuses a plain request can still serve a
+  browser render, and an exit that Google served an interstitial to still
+  answers the plain endpoint. Before this, one refused HTTP request removed
+  the exit from the browser pool as well, which emptied the pool after a
+  single request.
+- A timeout is not a dead exit any more. The plain transport notes `slow`
+  (`api/lib/googleLite.js`: `classifyFailure`), the render notes `slow` when
+  the navigation timed out (`api/lib/runner.js`) and only a real interstitial
+  is noted as `gated`. The exits are ordered by what they can do: tunnel first,
+  then slow, then gated, and the unknown exits in between.
+- A block belongs to the exit that got it. The race used to throw the whole
+  pool away after the first "unusual traffic" interstitial, so a request with
+  six residential exits tried one and gave up. Now only a block without an
+  exit (the address of the machine itself) ends the race
+  (`api/search.js`: the error carries the candidate it came from).
+- The lite path renders the page the browser can read. The basic-HTML surface
+  (`gbv=2`) carries no markup the extractor understands, and Google answers it
+  with an interstitial on residential exits anyway, so the browser renders the
+  normal SERP (`api/lib/googleLite.js`: `browserUrlFor`). The link resolution
+  of the lite path gets its own small budget (`LITE_GOTO_BUDGET_MS`, 8s) and a
+  render that starts after the request is out of time is not started at all.
+- A residential pool goes straight to the browser. The plain-HTTP race is the
+  cheap path for datacenter exits, but on residential exits it is refused
+  every time, so the lite path pins the browser transport
+  (`api/lib/lite.js`: `googleLiteSearch`).
+- The render budget follows the machine. One browser render per core is the
+  speed that works (`BROWSER_WORKERS`, default `cpus`), the navigation gets
+  12s and the ready wait 6s (`GOOGLE_NAV_MS`, `GOOGLE_READY_MS`), because a
+  render that runs next to three others misses its timeout on a page that
+  would have answered in 8s.
+- The pool can be a file that the operator checked (`PROXY_POOL_FILE`). The
+  file wins over the live feed (`api/lib/proxyPool.js`), so a list of exits
+  that were rendered against a real Google result page can be served as the
+  pool. The file is read again on every request, so a fresh list is picked up
+  without a restart.
+- The exits of a checked pool file are known to work, so the renderer does not
+  spend a probe on them again (`PROXY_POOL_VERIFIED=1`, `api/lib/proxyPool.js`:
+  `setFilePoolVerified`, `isVerifiedProxy`). Without it every request paid a
+  reachability probe per exit and the short probe budget threw away the slow
+  residential lines that answer in 10-20s.
+- The exit memory is visible (`GET /api/stats`, `exit_state`).
+
+### Verified
+
+- `npm test` — **257 passed**;
+- live, pool of 20 residential exits, every exit rendered against a real
+  Google result page: 5 exits answered with organic hits, the rest answered
+  with the interstitial or a timeout;
+- live, renderer with the checked pool: four queries, four answers, 2.7s,
+  10.3s, 2.7s and 2.9s, 4-5 hits each;
+- live, renderer with the raw feed: the same queries ended between 12s and
+  79s with no hits, because most of the exits are the ones Google blocks.
+
+Touched modules: `api/lib/exitState.js`, `api/lib/proxyFetch.js`,
+`api/lib/proxyPool.js`, `api/lib/google.js`, `api/lib/googleLite.js`,
+`api/lib/lite.js`, `api/lib/runner.js`, `api/lib/browserPool.js`,
+`api/lib/chromeFetch.js`, `api/search.js`, `api/stats.js`.
+
+Touched endpoints: `GET /api/stats` (`exit_state`).
+
+## 2026-12-04 - The checked pool is the whole pool, and it keeps itself fresh
+
+- The checked pool file is not thrown away by a short check. The Google check
+  writes the exits that answered first, the exits that answered in the last
+  pass behind them and the exits that were only checked at the end, so a pass
+  with few candidates cannot shrink the pool the renderer falls back to
+  (`/tmp/opencode/verify_google_exits.js`: the pool file is merged, the fresh
+  winners are written to the handover list).
+- The candidate source of the check was wrong. The harvested pool file holds
+  JSON rows, not bare addresses, so 47 of 100 candidates were checked as text
+  and failed in 1-10ms. Reading the `proxy` field of the row raised the yield
+  from 3 of 80 to 12 of 100 checked exits.
+- The renderer runs three renders next to each other on this machine
+  (`BROWSER_WORKERS=3`, `PROXY_RACE=3`), asks 16 exits per request
+  (`PROXY_ATTEMPTS=16`) and keeps the queue longer (`SLOT_WAIT_MS=30000`),
+  because the exits are blocked one after the other and a request that tries
+  four exits gives up long before it reaches the tenth.
+- The renderer picks up a rotated pool file without a restart: the file is read
+  on every request, and the supervisor rewrites it every cycle.
+
+### Verified
+
+- `npm test` — **257 passed**;
+- live, 40 candidates rendered against a real Google result page: 10 exits
+  answered with 6-9 organic hits, 11-32s per exit;
+- live, renderer with the fresh pool: six queries, four answers, 17s, 23s,
+  27s and 103s, 4-8 hits each; the two that failed spent the whole budget on
+  exits Google had blocked in the meantime;
+- live, the handover list in `/tmp/opencode/RESIDENTIAL_EXITS.md` holds the
+  exits with country and ISP, and the renderer start line that uses them.
+
+Touched modules: `api/lib/proxyPool.js`.
+
+Touched endpoints: none.
+
 ## 2026-11-22 - Google dork hits land exact and fast
 
 - A display URL of a card is cut short only when it carries an ellipsis. A

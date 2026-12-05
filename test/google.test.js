@@ -189,6 +189,28 @@ test('failing one port skips every port on that host', () => {
   ip.reset();
 });
 
+test('an exit that keeps failing waits longer every time', () => {
+  ip.reset();
+  const p = 'http://u:p@dead.example:8080';
+  for (let i = 0; i < ip.openAfter(); i++) ip.record(p, 'ERROR');
+  const first = ip.remainingMs(p);
+  assert.ok(first > 0);
+  for (let i = 0; i < ip.openAfter(); i++) ip.record(p, 'ERROR');
+  const second = ip.remainingMs(p);
+  assert.ok(second > first, `expected ${second} to be longer than ${first}`);
+  ip.reset();
+});
+
+test('an exit that answers again starts at the first cooldown again', () => {
+  ip.reset();
+  const p = 'http://u:p@back.example:8080';
+  for (let i = 0; i < ip.openAfter(); i++) ip.record(p, 'ERROR');
+  for (let i = 0; i < ip.openAfter(); i++) ip.record(p, 'ERROR');
+  ip.record(p, 'OK');
+  assert.equal(ip.remainingMs(p), 0);
+  ip.reset();
+});
+
 test('an exit that answered a site dork with hits of that site is remembered', () => {
   ip.reset();
   const good = 'http://u:p@scoped.example:8080';
@@ -198,8 +220,19 @@ test('an exit that answered a site dork with hits of that site is remembered', (
   assert.equal(ip.isScoped(good), true);
   assert.equal(ip.isScoped(broad), false);
   const snap = ip.snapshot();
-  assert.equal(snap['scoped.example'].scoped, true);
-  assert.equal(snap['broad.example'].scoped, false);
+  assert.equal(snap['u@scoped.example'].scoped, true);
+  assert.equal(snap['u@broad.example'].scoped, false);
+  ip.reset();
+});
+
+test('two lines of one relay are two exits', () => {
+  ip.reset();
+  const home = 'http://op-43:secret@127.0.0.1:8897';
+  const server = 'http://op-42:secret@127.0.0.1:8897';
+  assert.notEqual(g.proxyKey(home), g.proxyKey(server));
+  ip.record(home, 'ERROR');
+  assert.equal(ip.shouldSkip(home), true);
+  assert.equal(ip.shouldSkip(server), false);
   ip.reset();
 });
 
@@ -279,4 +312,42 @@ test('NAVIGATION_TIMEOUT and RESULT_TIMEOUT alias google timeouts', () => {
 test('countryFromProxy reads plus and query forms', () => {
   assert.equal(g.countryFromProxy('http://user+country=de:pass@h:80'), 'de');
   assert.equal(g.countryFromProxy('http://u:p@h:80?cc=fr'), 'fr');
+});
+
+test('a slow exit is probed again with a longer budget', async () => {
+  const net = require('node:net');
+  const server = net.createServer((sock) => {
+    setTimeout(() => {
+      sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    }, 700);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const prevSlow = process.env.GOOGLE_PROBE_SLOW_MS;
+  process.env.GOOGLE_PROBE_SLOW_MS = '3000';
+  try {
+    const ok = await g.probeProxy(`http://127.0.0.1:${port}`, 300);
+    assert.equal(ok, true);
+  } finally {
+    if (prevSlow === undefined) delete process.env.GOOGLE_PROBE_SLOW_MS;
+    else process.env.GOOGLE_PROBE_SLOW_MS = prevSlow;
+    server.close();
+  }
+});
+
+test('an exit that refuses the connection is not probed twice', async () => {
+  const net = require('node:net');
+  const server = net.createServer((sock) => sock.destroy());
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const prevSlow = process.env.GOOGLE_PROBE_SLOW_MS;
+  process.env.GOOGLE_PROBE_SLOW_MS = '3000';
+  try {
+    const ok = await g.probeProxy(`http://127.0.0.1:${port}`, 300);
+    assert.equal(ok, false);
+  } finally {
+    if (prevSlow === undefined) delete process.env.GOOGLE_PROBE_SLOW_MS;
+    else process.env.GOOGLE_PROBE_SLOW_MS = prevSlow;
+    server.close();
+  }
 });

@@ -772,7 +772,7 @@ async function googleExits() {
     const { getLivePool, refreshLivePool } = require('./proxyFetch');
     const exitState = require('./exitState');
     const user = getUserProxies().filter(Boolean);
-    if (user.length) return user.filter((p) => exitState.canUse(p));
+    if (user.length) return user.filter((p) => exitState.canUse(p, 'http') || exitState.canUse(p, 'browser'));
     let live = getLivePool();
     if (!live.length) {
       // Warm the pool once. On a cold start the live list is still downloading
@@ -792,7 +792,7 @@ async function googleExits() {
       live = getLivePool();
     }
     const pool = live.length ? live : googleProxyPool(getShardPool());
-    return pool.filter(Boolean).filter((p) => exitState.canUse(p));
+    return pool.filter(Boolean).filter((p) => exitState.canUse(p, 'http') || exitState.canUse(p, 'browser'));
   } catch {
     return [];
   }
@@ -823,6 +823,22 @@ async function googleLiteSearch({ engine, query, num, hl, gl, start, tbs, before
   // Without a residential exit the plain HTTP transport is useless, so every
   // round is a full browser render: fewer rounds, more exits per render.
   const httpUseful = googleLite.httpIsUseful(proxies);
+  // Residential exits answer the plain HTML endpoint with an interstitial far
+  // more often than the datacenter exits do, so the first HTTP round is
+  // usually wasted time. The browser is the transport that works there.
+  const residentialPresent = (() => {
+    try {
+      const { partitionPool } = require('./proxyPool');
+      return partitionPool(proxies || []).residential.length > 0;
+    } catch {
+      return false;
+    }
+  })();
+  if (residentialPresent) {
+    // The browser is the transport that answers on a residential pool, so the
+    // request starts there instead of paying for a refused HTTP round first.
+    transport = 'chrome';
+  }
   const rounds = proxyless
     ? 1
     : Math.max(1, Math.min(4, parseInt(process.env.LITE_GOOGLE_ROUNDS, 10) || (httpUseful ? 3 : 1)));
@@ -867,8 +883,12 @@ async function googleLiteSearch({ engine, query, num, hl, gl, start, tbs, before
       } catch (caught) {
         err = caught;
         // A blocked transport stays blocked: drop the pin so the next round
-        // rotates onto another exit instead of hammering the same one.
-        if (caught && caught.code === 'BLOCKED') transport = null;
+        // rotates onto another exit instead of hammering the same one. With a
+        // residential pool the browser is the transport that answers, so the
+        // next round goes there instead of paying for the same HTTP refusal.
+        if (caught && caught.code === 'BLOCKED') {
+          transport = residentialPresent ? 'chrome' : null;
+        }
       }
     }
     if (!pack) {

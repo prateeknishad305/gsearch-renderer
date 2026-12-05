@@ -239,6 +239,15 @@ function decodeChunked(body) {
   return chunks.length ? Buffer.concat(chunks) : src;
 }
 
+// A timeout is not the same as a dead exit: the transport gave up while the
+// exit was still working, which is the normal case for slow residential exits.
+function isTimeoutError(err) {
+  if (!err) return false;
+  const code = String(err.code || '');
+  if (code === 'TIMEOUT' || code === 'ETIMEDOUT' || code === 'ABORT_ERR') return true;
+  return /timed? ?out|timeout/i.test(String(err.message || ''));
+}
+
 function proxyAuth(proxy) {
   if (!proxy.username) return null;
   const user = decodeURIComponent(proxy.username);
@@ -437,14 +446,20 @@ function classifyFailure(proxy, err) {
     return;
   }
   if (code === 'PROXY_AUTH') {
-    exitState.note(proxy, 'dead');
+    exitState.note(proxy, 'dead', 'http');
     return;
   }
   if (err && (err.status === 403 || err.status === 407)) {
-    exitState.note(proxy, 'dead');
+    exitState.note(proxy, 'dead', 'http');
     return;
   }
-  exitState.note(proxy, 'dead');
+  // A timeout means the transport gave up, not that the exit is gone: slow
+  // residential exits answer after a few seconds and stay usable.
+  if (isTimeoutError(err)) {
+    exitState.note(proxy, 'slow', 'http');
+    return;
+  }
+  exitState.note(proxy, 'dead', 'http');
 }
 
 // One exit, one attempt. Resolves with the HTML of a usable SERP.
@@ -452,15 +467,15 @@ async function attemptExit(url, proxy, headers, timeoutMs) {
   let res;
   try {
     res = await fetchViaTunnel(url, proxy, headers, timeoutMs);
-    exitState.note(proxy, 'tunnel');
+    exitState.note(proxy, 'tunnel', 'http');
   } catch (err) {
     if (err && err.code === 'NO_TUNNEL') {
       // Confirm with one cheap plain-HTTP probe before giving up on the exit.
       try {
         await fetchViaPlainProxy(url, proxy, headers, Math.min(timeoutMs, 4000));
         exitState.note(proxy, 'plain');
-      } catch {
-        exitState.note(proxy, 'dead');
+      } catch (plainErr) {
+        exitState.note(proxy, isTimeoutError(plainErr) ? 'slow' : 'dead', 'http');
       }
     } else {
       classifyFailure(proxy, err);
@@ -468,7 +483,7 @@ async function attemptExit(url, proxy, headers, timeoutMs) {
     throw err;
   }
   if (res.status >= 300 && res.status < 400) {
-    exitState.note(proxy, 'tunnel');
+    exitState.note(proxy, 'tunnel', 'http');
     throw blockedError(`exit answered with redirect ${res.status}`);
   }
   if (res.status < 200 || res.status >= 300) {
@@ -477,20 +492,23 @@ async function attemptExit(url, proxy, headers, timeoutMs) {
   if (isGoogleBlocked(res.html, res.finalUrl)) {
     // The exit tunnels fine, Google just served it an interstitial. Remember
     // that so it is tried after the clean exits instead of first.
-    exitState.note(proxy, 'gated');
+    exitState.note(proxy, 'gated', 'http');
     throw blockedError('exit returned an interstitial');
   }
   if (!looksLikeSerp(res.html)) {
-    exitState.note(proxy, 'gated');
+    exitState.note(proxy, 'gated', 'http');
     throw blockedError('exit returned no organic results');
   }
-  exitState.note(proxy, 'tunnel');
+  exitState.note(proxy, 'tunnel', 'http');
   return { html: res.html, transport: 'proxy', proxy };
 }
 
 // Races exits and resolves with the first usable SERP.
 function raceExits(url, headers, proxies, timeoutMs) {
-  const usable = exitState.sortByReliability((proxies || []).filter((p) => exitState.canUse(p)));
+  const usable = exitState.sortByReliability(
+    (proxies || []).filter((p) => exitState.canUse(p, 'http')),
+    'http'
+  );
   if (!usable.length) return Promise.reject(new Error('no usable exits'));
   const tasks = usable.map((proxy) => () => attemptExit(url, proxy, headers, timeoutMs));
   return firstGood(tasks);
@@ -549,6 +567,23 @@ function pickRenderBrowser(requested) {
 // Renders Google in a real browser. Datacenter exits get blocked quickly, so
 // the exits are tried in chunks: the first chunk runs in parallel, and when it
 // fails the next chunk gets its turn instead of failing the whole request.
+// The basic-HTML surface (gbv=2) carries no result markup that the DOM
+// extractor understands, and Google answers it with an interstitial on most
+// residential exits anyway. The browser therefore renders the normal SERP,
+// whose structure the extractor reads.
+function browserUrlFor(url) {
+  try {
+    const u = new URL(url);
+    if (u.searchParams.has('gbv')) {
+      u.searchParams.delete('gbv');
+      return u.toString();
+    }
+  } catch {
+    /* ignore */
+  }
+  return url;
+}
+
 async function fetchViaChrome(url, proxies, timeoutMs, options = {}) {
   const chromeFetch = require('./chromeFetch');
   if (!chromeFetch.fetchOn()) {
@@ -556,28 +591,51 @@ async function fetchViaChrome(url, proxies, timeoutMs, options = {}) {
     e.code = 'SKIP';
     throw e;
   }
-  const timeout = Math.max(12000, timeoutMs || 0, intEnv('CHROME_FETCH_MS', 12000));
+  const timeout = Math.max(12000, timeoutMs || 0, intEnv('CHROME_FETCH_MS', 20000));
+  // A Google render that has to wait out the navigation budget of the full
+  // renderer gives a blocked exit 20 seconds of the request budget before it
+  // is written off. The exits that answer with results need far less, so the
+  // lite browser uses the navigation budget of the full Google path: more
+  // exits fit into the same request.
+  const googleNav = g.navTimeoutMs ? g.navTimeoutMs() : 9000;
+  const navBudget = Math.min(timeout, googleNav);
   const deadlineLeft = options.deadlineAt ? options.deadlineAt - Date.now() : Infinity;
-  const renderTimeout = Number.isFinite(deadlineLeft) ? Math.max(8000, Math.min(timeout, deadlineLeft)) : timeout;
-  const list = (proxies || []).filter(Boolean).filter((p) => exitState.canUse(p));
-  const workers = Math.max(1, Math.min(6, intEnv('CHROME_FETCH_WORKERS', Math.max(1, Math.min(3, cpuCount())))));
+  const renderTimeout = Number.isFinite(deadlineLeft) ? Math.max(8000, Math.min(navBudget, deadlineLeft)) : navBudget;
+  const list = (proxies || []).filter(Boolean).filter((p) => exitState.canUse(p, 'browser'));
+  const workers = Math.max(1, Math.min(6, intEnv('CHROME_FETCH_WORKERS', Math.max(1, Math.min(4, cpuCount())))));
   const maxChunks = Math.max(1, intEnv('LITE_CHROME_CHUNKS', 3));
   const flavor = pickRenderBrowser(options.browser);
   // Without a usable exit, render on the host IP: on a residential or clean
   // machine that is the only way to get a SERP at all.
-  const ordered = exitState.sortByReliability(list);
+  const ordered = exitState.sortByReliability(list, 'browser');
+  // An exit that answered Google with results a moment ago is asked first:
+  // most residential exits are blocked, so the working one is worth more than
+  // a fresh one that has not been tried yet.
+  const ip = require('./googleIp');
+  const prioritized = ordered.slice().sort((a, b) => (ip.isGood(b) ? 1 : 0) - (ip.isGood(a) ? 1 : 0));
   const chunks = [];
-  for (let i = 0; i < ordered.length && chunks.length < maxChunks; i += workers) {
-    chunks.push(ordered.slice(i, i + workers));
+  for (let i = 0; i < prioritized.length && chunks.length < maxChunks; i += workers) {
+    chunks.push(prioritized.slice(i, i + workers));
   }
   if (!chunks.length) chunks.push([null]);
   const render = async (proxy) => {
-    const r = await chromeFetch.fetchHtml(url, {
+    // A render that starts after the request is out of time only steals the
+    // browser slots from the requests that still have time left.
+    if (options.deadlineAt && Date.now() >= options.deadlineAt) {
+      const e = new Error('request deadline reached before the render started');
+      e.code = 'TIMEOUT';
+      throw e;
+    }
+    const r = await chromeFetch.fetchHtml(browserUrlFor(url), {
       proxy,
       timeoutMs: renderTimeout,
       engine: 'google',
       browser: flavor,
       deadlineAt: options.deadlineAt,
+      // The lite path is the cheap one: resolving every encrypted link can
+      // take longer than the render itself, and a display URL is enough for
+      // the hits the lite engine returns.
+      gotoBudgetMs: intEnv('LITE_GOTO_BUDGET_MS', 8000),
     });
     const html = r && r.html;
     if (!html || isGoogleBlocked(html, r.finalUrl)) {
@@ -585,6 +643,12 @@ async function fetchViaChrome(url, proxies, timeoutMs, options = {}) {
     }
     if (!looksLikeSerp(html)) {
       throw blockedError('browser returned no organic results');
+    }
+    // The exit answered with results: it is the one that works, so it is
+    // asked first from now on.
+    if (proxy) {
+      exitState.note(proxy, 'tunnel', 'browser');
+      ip.record(proxy, 'OK');
     }
     if (r.extras && !/<!--gsearch-extras:/.test(html)) {
       const { extrasComment } = require('./googleExtract');
@@ -609,12 +673,17 @@ async function fetchViaChrome(url, proxies, timeoutMs, options = {}) {
   const { firstOk } = require('./proxyRace');
   let lastErr = null;
   for (const chunk of chunks) {
+    if (options.deadlineAt && Date.now() >= options.deadlineAt) break;
     try {
       return await firstOk(chunk.map((proxy) => () => render(proxy)));
     } catch (err) {
       lastErr = err;
       for (const p of chunk) {
-        if (p) exitState.note(p, 'gated');
+        if (!p) continue;
+        // Only a real interstitial means the exit is gated. A timeout means the
+        // exit was slower than the render budget, and a slow exit still works.
+        if (err && err.code === 'BLOCKED') exitState.note(p, 'gated', 'browser');
+        else if (isTimeoutError(err)) exitState.note(p, 'slow', 'browser');
       }
     }
   }
@@ -639,7 +708,7 @@ function httpIsUseful(proxies) {
     const { partitionPool } = require('./proxyPool');
     const residential = partitionPool(proxies || []).residential;
     return residential.some((proxy) => {
-      const state = exitState.get(proxy);
+      const state = exitState.get(proxy, 'http');
       return !state || state.kind !== 'gated';
     });
   } catch {
@@ -704,7 +773,7 @@ async function fetchGoogleLite({
     // The pin is only worth keeping while the exit behind it is still good.
     // An exit that answered with the JS shell is known to be gated, so the
     // next page goes to the browser instead of racing the same refused exit.
-    const pinned = proxies.find((p) => exitState.canUse(p) && !exitState.isGated(p));
+    const pinned = proxies.find((p) => exitState.canUse(p, 'http') && !exitState.isGated(p, 'http'));
     attempts = pinned
       ? [exitsAttempt].concat(allowDirect ? [directAttempt] : [])
       : (allowChrome ? [chromeAttempt] : [exitsAttempt]);

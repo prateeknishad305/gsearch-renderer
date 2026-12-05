@@ -28,7 +28,10 @@ const serverless = !!(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
 // One browser context per core is the sweet spot: more of them only makes the
 // renders slower, fewer of them leaves cores idle. One context more than the
 // cores keeps the queue short while the racing renders share the CPUs.
-const WORKERS = intEnv('BROWSER_WORKERS', intEnv('MAX_CONTEXTS', serverless ? 1 : Math.max(1, Math.min(4, cpuCount() + 1))));
+// A browser render is CPU bound, so running more renders than the machine has
+// cores does not make them faster: every render slows down and starts to miss
+// its navigation timeout. One render per core is the speed that works.
+const WORKERS = intEnv('BROWSER_WORKERS', intEnv('MAX_CONTEXTS', serverless ? 1 : Math.max(1, Math.min(4, cpuCount()))));
 const MAX_CONTEXTS = WORKERS;
 
 const cache = new Map();
@@ -168,9 +171,16 @@ async function checkout(opts) {
     busyPages += 1;
     return w;
   }
+  const timing = String(process.env.GOOGLE_TIMING || '0') === '1';
+  const started = Date.now();
   const browser = await getBrowser({ disableHttp2, browser: opts.browser });
+  const afterBrowser = Date.now();
   const context = await newContext(browser, opts);
+  const afterContext = Date.now();
   const page = await context.newPage();
+  if (timing && Date.now() - started >= 2000) {
+    console.error(`[checkout] ${key} browser=${afterBrowser - started}ms context=${afterContext - afterBrowser}ms page=${Date.now() - afterContext}ms`);
+  }
   createdPages += 1;
   busyPages += 1;
   return { page, context, browser, key, disableHttp2 };
@@ -228,7 +238,7 @@ async function withPage(opts, fn) {
   try {
     // The launch of a browser is the slow part of a cold request, so the
     // checkout gets more time than the navigation itself.
-    const checkoutMs = intEnv('BROWSER_CHECKOUT_MS', Math.max(12000, opts.navMs || 0));
+    const checkoutMs = intEnv('BROWSER_CHECKOUT_MS', Math.max(25000, opts.navMs || 0));
     const pending = checkout(opts).then((w) => {
       if (cancelled) {
         busyPages = Math.max(0, busyPages - 1);

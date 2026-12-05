@@ -7,3 +7,9 @@ node_modules/
 *.log
 logs/
 .DS_Store
+HOME_EXIT.md
+RESIDENTIAL_EXITS.md
+RESIDENTIAL_EXITS.txt
+residential_google_pool.txt
+residential_mixed_pool.txt
+residential_top10.txt

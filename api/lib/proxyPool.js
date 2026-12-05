@@ -157,6 +157,17 @@ function getProxyPool() {
   }
   const envPool = String(process.env.PROXY_POOL || '').trim();
   if (envPool) return splitPool(envPool);
+  // A pool file that the operator pointed at is the pool they want, even when
+  // the live feed has exits: the file holds the exits that were checked.
+  const file = String(process.env.PROXY_POOL_FILE || '').trim();
+  if (file) {
+    const listed = filePool();
+    if (listed.length) {
+      markPoolKind(listed, String(process.env.PROXY_POOL_KIND || '').trim().toLowerCase());
+      setFilePoolVerified(String(process.env.PROXY_POOL_VERIFIED || '') === '1');
+      return listed;
+    }
+  }
   try {
     const { getLivePool } = require('./proxyFetch');
     const live = getLivePool();
@@ -242,6 +253,18 @@ function proxyParts(proxy) {
 // has to survive that.
 const proxyKinds = new Map();
 
+// A pool file holds bare addresses, so the name of the exit says nothing about
+// where it exits from. The operator checked the file, so the file carries the
+// kind of the exits it holds.
+const fileKinds = new Map();
+
+function markPoolKind(list, kind) {
+  if (kind !== 'residential' && kind !== 'datacenter') return;
+  for (const proxy of list || []) {
+    if (proxy) fileKinds.set(String(proxy), kind);
+  }
+}
+
 function setProxyKinds(kinds) {
   proxyKinds.clear();
   if (!kinds || typeof kinds.forEach !== 'function') return;
@@ -254,9 +277,76 @@ function clearProxyKinds() {
   proxyKinds.clear();
 }
 
+// The scheme of an exit and the verdict of the feed that published it travel
+// with the pool.  A SOCKS5 exit only speaks SOCKS5, so an exit that was
+// checked with a SOCKS handshake must not be dialled as an HTTP proxy, and an
+// exit the feed already verified against Google must not be probed again with
+// a budget that is shorter than the exit needs.
+const proxySchemes = new Map();
+const verifiedProxies = new Set();
+
+function setProxySchemes(schemes) {
+  proxySchemes.clear();
+  if (!schemes || typeof schemes.forEach !== 'function') return;
+  schemes.forEach((scheme, proxy) => {
+    const value = String(scheme || '').toLowerCase();
+    if (value === 'socks5' || value === 'socks5h' || value === 'http' || value === 'https') {
+      proxySchemes.set(String(proxy), value);
+    }
+  });
+}
+
+function clearProxySchemes() {
+  proxySchemes.clear();
+}
+
+function proxyScheme(proxy) {
+  if (!proxy) return null;
+  return proxySchemes.get(String(proxy)) || null;
+}
+
+function markProxyScheme(proxy, scheme) {
+  if (!proxy) return;
+  const value = String(scheme || '').toLowerCase();
+  if (value === 'socks5' || value === 'socks5h' || value === 'http' || value === 'https') {
+    proxySchemes.set(String(proxy), value);
+  }
+}
+
+function isSocksProxy(proxy) {
+  const scheme = proxyScheme(proxy);
+  return !!scheme && scheme.startsWith('socks');
+}
+
+function setVerifiedProxies(list) {
+  verifiedProxies.clear();
+  const items = Array.isArray(list) ? list : [];
+  for (const proxy of items) {
+    if (proxy) verifiedProxies.add(String(proxy));
+  }
+}
+
+function clearVerifiedProxies() {
+  verifiedProxies.clear();
+}
+
+// A pool file that the operator checked holds exits that were verified
+// against Google, so the renderer does not spend a probe on them again.
+let filePoolVerified = false;
+
+function setFilePoolVerified(value) {
+  filePoolVerified = !!value;
+}
+
+function isVerifiedProxy(proxy) {
+  if (!proxy) return false;
+  if (filePoolVerified && fileKinds.has(String(proxy))) return true;
+  return verifiedProxies.has(String(proxy));
+}
+
 function classifyProxy(proxy) {
   if (!proxy) return 'direct';
-  const known = proxyKinds.get(String(proxy));
+  const known = proxyKinds.get(String(proxy)) || fileKinds.get(String(proxy));
   if (known) return known;
   const { host, user } = proxyParts(proxy);
   if (RESI_HOST.test(host) || RESI_USER.test(user)) return 'residential';
@@ -431,5 +521,15 @@ module.exports = {
   googleProxyPool,
   otherProxyPool,
   setProxyKinds,
+  markPoolKind,
   clearProxyKinds,
+  setProxySchemes,
+  clearProxySchemes,
+  proxyScheme,
+  markProxyScheme,
+  isSocksProxy,
+  setVerifiedProxies,
+  setFilePoolVerified,
+  clearVerifiedProxies,
+  isVerifiedProxy,
 };

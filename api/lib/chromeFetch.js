@@ -211,7 +211,7 @@ function hasHits(html, engine) {
   return /<h3/i.test(html) || /<cite/i.test(html);
 }
 
-async function fetchHtml(url, { proxy, timeoutMs, engine, allowDirect = true, browser, deadlineAt = 0 } = {}) {
+async function fetchHtml(url, { proxy, timeoutMs, engine, allowDirect = true, browser, deadlineAt = 0, gotoBudgetMs = 0 } = {}) {
   if (!fetchOn()) {
     const e = new Error('chrome fetch off');
     e.code = 'SKIP';
@@ -228,7 +228,7 @@ async function fetchHtml(url, { proxy, timeoutMs, engine, allowDirect = true, br
   const site = siteOf(engine);
   // The encrypted links are resolved after the render, so the outer timeout
   // has to cover the navigation and the redirect resolution together.
-  const gotoBudget = intEnv('GOTO_BUDGET_MS', 50000);
+  const gotoBudget = gotoBudgetMs > 0 ? gotoBudgetMs : intEnv('GOTO_BUDGET_MS', 50000);
   // The outer timeout follows the deadline of the request: the render itself
   // can take longer than the navigation timeout, and the redirect resolution
   // has to stop before this timeout hits.

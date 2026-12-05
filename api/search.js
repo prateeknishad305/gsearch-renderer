@@ -35,6 +35,8 @@ const gotoPool = require('./lib/gotoPool');
 const googleIp = require('./lib/googleIp');
 const proxyRace = require('./lib/proxyRace');
 const googleCse = require('./lib/googleCse');
+const exitState = require('./lib/exitState');
+const exitReputation = require('./lib/exitReputation');
 
 const MAX_NUM = 100;
 const MAX_PAGES = 10;
@@ -240,6 +242,29 @@ function searchBudgetMs(engine) {
   return requestTimeoutMs();
 }
 
+// The key under which the exit of a request is remembered. A session id from
+// the client wins over the query, so a client that walks through pages or
+// dorks keeps one address for the whole walk.
+function stickyKeyFor(engine, query, hl, gl, session) {
+  if (!isGoogleEngine(engine)) return '';
+  const id = String(session || '').trim();
+  if (id) return `s:${id}`;
+  return `g:${query}|${hl}|${gl}`;
+}
+
+// The pool the operator configured, kept even when every entry was put aside
+// by the filters above.  A pool of consented exits is the only traffic the
+// caller wants to see, so the request goes through one of those exits
+// instead of leaving the machine on its own address.
+function keptPoolProxies() {
+  try {
+    const raw = getShardPool().map(toChromiumProxy).filter((p) => p && chromiumProxyOk(p));
+    return raw.slice(0, 2);
+  } catch {
+    return [];
+  }
+}
+
 function buildGoogleTries(explicitProxy, stickyKey, scoped) {
   if (explicitProxy) return [g.preferHttp(explicitProxy)];
   if (process.env.PROXY_SERVER === undefined) {
@@ -252,6 +277,14 @@ function buildGoogleTries(explicitProxy, stickyKey, scoped) {
   }
   let pool = uniqueHosts(googleProxyPool(getShardPool()).map((p) => g.preferHttp(p)));
   pool = googleIp.pickOpen(pool);
+  pool = exitState.sortByReliability(pool.filter((p) => exitState.canUse(p, 'browser')), 'browser');
+  // The reputation of the address behind an exit decides which of two equally
+  // reliable exits is asked first: an address that no database knows as a
+  // proxy or a hosting address survives the second search, an address that
+  // every database knows is a proxy does not.
+  pool = exitReputation.withoutHosting(pool);
+  pool = exitReputation.order(pool);
+  exitReputation.schedule(pool);
   // An exit that answered a site dork with hits of that site is asked first
   // too: the other exits answer with a broad SERP, and the render of a broad
   // SERP is a render that is thrown away. The exits that rendered Google a
@@ -292,6 +325,10 @@ function buildGoogleTries(explicitProxy, stickyKey, scoped) {
   const hasResi = usable.some((p) => classifyProxy(p) === 'residential') || partitionPool(pool).residential.length > 0;
   const fallbackDirect = String(process.env.PROXY_FALLBACK_DIRECT || '1') !== '0' && !user && !hasResi;
   if (fallbackDirect && !usable.includes(null)) usable.push(null);
+  if (!usable.length) {
+    const kept = keptPoolProxies();
+    if (kept.length) return kept;
+  }
   return usable.length ? usable : [null];
 }
 
@@ -317,13 +354,17 @@ function buildTries(explicitProxy, proxyless, engine, stickyKey, scoped) {
   }
   const usable = tries.map(toChromiumProxy).filter((p) => p == null || chromiumProxyOk(p));
   const fallbackDirect = String(process.env.PROXY_FALLBACK_DIRECT || '1') !== '0';
+  if (!fallbackDirect && !usable.length) {
+    const kept = keptPoolProxies();
+    if (kept.length) return kept;
+  }
   if (fallbackDirect || usable.length === 0) usable.push(null);
   return usable;
 }
 
 // Runs one engine, optionally across multiple result pages, merging unique URLs.
 // autoPages=true keeps fetching until `num` unique URLs (or MAX_PAGES).
-async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en', gl = 'us', proxy, debug, autoPages = false, proxyless = false, liteOnly = false, renderOnly = false, browser, browserReq, deadlineAt, tbs, before, after }) {
+async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en', gl = 'us', proxy, debug, autoPages = false, proxyless = false, liteOnly = false, renderOnly = false, browser, browserReq, deadlineAt, tbs, before, after, session }) {
   const pageCount = Math.min(Math.max(1, pages), MAX_PAGES);
   const step = pageStep(engine, num);
   const perPage = perPageNum(engine, num);
@@ -447,7 +488,11 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
   let extras = null;
   let lastErr = new Error('no search attempt could be made');
   let filteredOut = false;
-  const stickyKey = isGoogleEngine(engine) ? `g:${query}|${hl}|${gl}` : '';
+  // A client that sends a session id gets the same exit for every query of
+  // that session, the way a residential network keeps one address for one
+  // session. Google reads a sequence of searches from one address as one
+  // user; a session that changes its address every query reads as a crowd.
+  const stickyKey = stickyKeyFor(engine, query, hl, gl, session);
   // Google drops the "site:" operator on automated traffic and answers with a
   // broad SERP. The render that comes back from such an exit is useless for a
   // site dork, so the race skips it and takes the answer of another exit
@@ -508,8 +553,12 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
       }
       if (isGoogleEngine(engine) && candidate) {
         // The probe is only a reachability check. An exit that rendered Google
-        // a moment ago is known to work, so the extra request is skipped.
-        const ok = googleIp.isGood(candidate) ? true : await g.probeProxy(candidate);
+        // a moment ago is known to work, so the extra request is skipped. An
+        // exit that the feed verified against Google is known to work as well,
+        // and it is often a slow residential line that the short probe
+        // budget would throw away.
+        const known = googleIp.isGood(candidate);
+        const ok = known ? true : await g.probeLive(candidate);
         if (!ok) {
           googleIp.record(candidate, 'ERROR');
           const e = new Error('probe failed');
@@ -539,6 +588,7 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
         return { pageResults: r.results, used: candidate, dur: r.duration_ms, extras: r.extras || null };
       } catch (caught) {
         if (candidate && !isGoogleEngine(engine)) googleIp.record(candidate, (caught && caught.code) || 'ERROR');
+        if (caught && typeof caught === 'object' && caught.candidate === undefined) caught.candidate = candidate;
         throw caught;
       }
     }
@@ -574,7 +624,11 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
           console.error(`[attempt] engine=${engine} code=${(caught && caught.code) || 'ERROR'} msg=${why}`);
         }
         if (isGoogleEngine(engine)) dropStickyGoogleProxy(stickyKey);
-        if (isHardBlock(caught)) {
+        // A block that came from an exit belongs to that exit: the next exits
+        // have their own reputation with Google, so the pool is not thrown
+        // away. A block without an exit is a block of the address this
+        // machine has, and no other exit will do better.
+        if (isHardBlock(caught) && !caught.candidate) {
           if (isGoogleEngine(engine)) skipProxies = true;
         }
       }
@@ -849,6 +903,8 @@ async function handleSearch(req, res) {
   const tbs = String(req.query.tbs || '').trim();
   const before = String(req.query.before || '').trim();
   const after = String(req.query.after || '').trim();
+  // One session id pins one exit for every query that carries it.
+  const session = String(req.query.session || '').trim().slice(0, 64);
   const mode = String(req.query.mode || 'fallback').toLowerCase() === 'merge' ? 'merge' : 'fallback';
   const shodanOpts = parseShodanOptions(req.query);
   const dorkInfo = parseDork(q);
@@ -917,7 +973,7 @@ async function handleSearch(req, res) {
       engineList.map(async (engine) => {
         try {
           const engineQuery = dorkMode ? adaptQuery(q, engine) : q;
-          const r = await searchEngine({ engine, query: engineQuery, num, pages, start, hl, gl, proxy, debug, autoPages, proxyless, liteOnly, renderOnly, browser, browserReq, deadlineAt: Date.now() + searchBudgetMs(engine), tbs, before, after });
+          const r = await searchEngine({ engine, query: engineQuery, num, pages, start, hl, gl, proxy, debug, autoPages, proxyless, liteOnly, renderOnly, browser, browserReq, deadlineAt: Date.now() + searchBudgetMs(engine), tbs, before, after, session });
           let results = shodanOptionsActive(shodanOpts)
             ? applyShodanOptions(r.results, shodanOpts)
             : r.results;
@@ -1020,7 +1076,7 @@ async function handleSearch(req, res) {
       let results = [];
       let filteredAny = false;
       for (let attempt = 0; attempt <= dorkRetries; attempt += 1) {
-        r = await searchEngine({ engine, query: engineQuery, num, pages, start, hl, gl, proxy, debug, autoPages, proxyless, liteOnly, renderOnly, browser, browserReq, deadlineAt: engineDeadline, tbs, before, after });
+        r = await searchEngine({ engine, query: engineQuery, num, pages, start, hl, gl, proxy, debug, autoPages, proxyless, liteOnly, renderOnly, browser, browserReq, deadlineAt: engineDeadline, tbs, before, after, session });
         fetched = (r.results || []).length;
         results = shodanOptionsActive(shodanOpts)
           ? applyShodanOptions(r.results, shodanOpts)
@@ -1229,3 +1285,6 @@ module.exports.parseEngineList = parseEngineList;
 module.exports.ALL_SEARCH_ENGINES = ALL_SEARCH_ENGINES;
 module.exports.withGoogleLiteFallback = withGoogleLiteFallback;
 module.exports.fallbackDelayMs = fallbackDelayMs;
+module.exports.stickyKeyFor = stickyKeyFor;
+module.exports.buildGoogleTries = buildGoogleTries;
+module.exports.keptPoolProxies = keptPoolProxies;

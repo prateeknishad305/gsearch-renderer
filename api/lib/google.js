@@ -223,6 +223,12 @@ function isJunkUrl(url) {
 function preferHttp(proxy) {
   const p = String(proxy || '');
   if (/^socks5h?:\/\//i.test(p) && envFlag('GOOGLE_PREFER_HTTP', true)) {
+    try {
+      const { isSocksProxy } = require('./proxyPool');
+      if (isSocksProxy(p)) return p;
+    } catch {
+      /* pool not loaded */
+    }
     return p.replace(/^socks5h?:/i, 'http:');
   }
   return p;
@@ -232,7 +238,11 @@ function proxyKey(proxy) {
   if (!proxy) return 'direct';
   try {
     const u = new URL(proxy);
-    return (u.hostname || '').toLowerCase() || 'direct';
+    const host = (u.hostname || '').toLowerCase() || 'direct';
+    // Two lines of the same relay are two different exits: the user of the
+    // proxy is the name of the line, so the state of one line is not the
+    // state of the other.
+    return u.username ? `${decodeURIComponent(u.username)}@${host}` : host;
   } catch {
     return String(proxy);
   }
@@ -336,12 +346,62 @@ function navWaitUntil() {
   return envFlag('GOOGLE_NAV_COMMIT', true) ? 'commit' : 'domcontentloaded';
 }
 
-function navTimeoutMs() {
-  return firstInt(['GOOGLE_NAV_MS', 'NAVIGATION_TIMEOUT'], 9000);
+// A relay on this machine (the collector bridge) carries every byte over a
+// second connection, so the page needs a longer budget there.
+function relayProxy(proxy) {
+  if (!proxy) return false;
+  try {
+    const host = new URL(proxy).hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
 }
 
-function readyTimeoutMs() {
-  return firstInt(['GOOGLE_READY_MS', 'RESULT_TIMEOUT'], 4500);
+function navTimeoutMs(proxy) {
+  const base = firstInt(['GOOGLE_NAV_MS', 'NAVIGATION_TIMEOUT'], 12000);
+  if (relayProxy(proxy)) return Math.max(base, firstInt(['RELAY_NAV_MS'], 32000));
+  return base;
+}
+
+function readyTimeoutMs(proxy) {
+  const base = firstInt(['GOOGLE_READY_MS', 'RESULT_TIMEOUT'], 6000);
+  if (relayProxy(proxy)) return Math.max(base, firstInt(['RELAY_READY_MS'], 20000));
+  return base;
+}
+
+// A page that answers with one result is a page that is still being built:
+// the result list grows while the browser is still reading the scripts.  The
+// wait looks for a few results, so the list that is read afterwards holds
+// the whole page and not only its first line.
+function readyMinResults() {
+  return Math.max(1, firstInt(['GOOGLE_READY_MIN'], 3));
+}
+
+// The result list of a page is read when it stops growing.  A page that is
+// still being built has a list that grows a little with every script it
+// runs, and a list that is read too early holds one line of a page that has
+// ten.
+async function settleResults(page, options = {}) {
+  const quietMs = Number(options.quietMs || firstInt(['GOOGLE_SETTLE_QUIET_MS'], 800));
+  const maxMs = Number(options.maxMs || firstInt(['GOOGLE_SETTLE_MAX_MS'], 8000));
+  const min = Number(options.min || readyMinResults());
+  const deadline = Date.now() + maxMs;
+  let last = -1;
+  let quietSince = Date.now();
+  while (Date.now() < deadline) {
+    const count = await page
+      .evaluate(() => document.querySelectorAll('h3').length)
+      .catch(() => 0);
+    if (count !== last) {
+      last = count;
+      quietSince = Date.now();
+    } else if (count >= min && Date.now() - quietSince >= quietMs) {
+      return count;
+    }
+    await page.waitForTimeout(200);
+  }
+  return last;
 }
 
 function postReadyDelayMs(hasH3) {
@@ -383,29 +443,31 @@ function probeMs() {
   return intEnv('GOOGLE_PROBE_MS', 400);
 }
 
-function probeProxy(proxy, timeoutMs) {
-  const t = timeoutMs == null ? probeMs() : timeoutMs;
-  if (!proxy || t <= 0) return Promise.resolve(true);
+function probeSlowMs() {
+  return intEnv('GOOGLE_PROBE_SLOW_MS', 5000);
+}
+
+function probeOnce(proxy, timeoutMs) {
   let u;
   try {
     u = new URL(proxy);
   } catch {
-    return Promise.resolve(false);
+    return Promise.resolve({ ok: false, slow: false });
   }
   if (/^socks/i.test(u.protocol)) {
     const host = u.hostname;
     const port = Number(u.port) || 1080;
     return new Promise((resolve) => {
       const sock = net.connect({ host, port });
-      const done = (ok) => {
+      const done = (ok, slow) => {
         sock.removeAllListeners();
         sock.destroy();
-        resolve(ok);
+        resolve({ ok, slow });
       };
-      sock.setTimeout(t);
-      sock.once('connect', () => done(true));
-      sock.once('timeout', () => done(false));
-      sock.once('error', () => done(false));
+      sock.setTimeout(timeoutMs);
+      sock.once('connect', () => done(true, false));
+      sock.once('timeout', () => done(false, true));
+      sock.once('error', () => done(false, false));
     });
   }
   const host = u.hostname;
@@ -417,12 +479,12 @@ function probeProxy(proxy, timeoutMs) {
   return new Promise((resolve) => {
     const sock = net.connect({ host, port });
     let buf = '';
-    const done = (ok) => {
+    const done = (ok, slow) => {
       sock.removeAllListeners();
       sock.destroy();
-      resolve(ok);
+      resolve({ ok, slow });
     };
-    sock.setTimeout(t);
+    sock.setTimeout(timeoutMs);
     sock.once('connect', () => {
       const hdrs = [
         'CONNECT www.google.com:443 HTTP/1.1',
@@ -436,13 +498,75 @@ function probeProxy(proxy, timeoutMs) {
       buf += chunk.toString('latin1');
       const nl = buf.indexOf('\r\n');
       if (nl < 0) return;
-      done(/^HTTP\/\d(?:\.\d)?\s+200\b/.test(buf.slice(0, nl)));
+      done(/^HTTP\/\d(?:\.\d)?\s+200\b/.test(buf.slice(0, nl)), false);
     });
-    sock.once('timeout', () => done(false));
-    sock.once('error', () => done(false));
-    sock.once('end', () => done(/^HTTP\/\d(?:\.\d)?\s+200\b/.test(buf)));
+    sock.once('timeout', () => done(false, true));
+    sock.once('error', () => done(false, false));
+    sock.once('end', () => done(/^HTTP\/\d(?:\.\d)?\s+200\b/.test(buf), false));
   });
 }
+
+async function probeProxy(proxy, timeoutMs) {
+  const t = timeoutMs == null ? probeMs() : timeoutMs;
+  if (!proxy || t <= 0) return true;
+  const first = await probeOnce(proxy, t);
+  if (first.ok) return true;
+  const slowBudget = probeSlowMs();
+  if (!first.slow || t >= slowBudget) return false;
+  const second = await probeOnce(proxy, slowBudget);
+  return second.ok;
+}
+
+// A proxy that answered a moment ago does not need the probe, but a proxy
+// that only ever answered long ago does: an open proxy on a consumer
+// network stops answering without warning, and a render that waits for it
+// costs the whole navigation budget. The budget here is short on purpose,
+// because the question is only whether the exit still says something.
+function probeBudgetFor(proxy) {
+  if (!proxy) return null;
+  const live = intEnv('GOOGLE_PROBE_LIVE_MS', 2500);
+  const slow = intEnv('GOOGLE_PROBE_LIVE_SLOW_MS', 8000);
+  return { live, slow };
+}
+
+// The port of the proxy is what dies first: an open proxy on a consumer
+// network stops answering, and a connection to a port that nobody listens
+// on fails at once. A connection that is accepted is enough to say the exit
+// is alive, because a proxy that accepts and then forwards badly is rare,
+// and the render catches it anyway.
+function connectOnce(proxy, timeoutMs) {
+  let u;
+  try {
+    u = new URL(proxy);
+  } catch {
+    return Promise.resolve({ ok: false, slow: false });
+  }
+  const host = u.hostname;
+  const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
+  return new Promise((resolve) => {
+    const sock = net.connect({ host, port });
+    const done = (ok, slow) => {
+      sock.removeAllListeners();
+      sock.destroy();
+      resolve({ ok, slow });
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once('connect', () => done(true, false));
+    sock.once('timeout', () => done(false, true));
+    sock.once('error', () => done(false, false));
+  });
+}
+
+async function probeLive(proxy, budget) {
+  const b = budget || probeBudgetFor(proxy);
+  if (!b) return true;
+  const first = await connectOnce(proxy, b.live);
+  if (first.ok) return true;
+  if (!first.slow) return false;
+  const second = await connectOnce(proxy, b.slow);
+  return second.ok;
+}
+
 
 function isSorryUrl(url) {
   return /\/sorry\b|\/recaptcha\b|unusual.?traffic/i.test(String(url || ''));
@@ -598,6 +722,8 @@ module.exports = {
   navWaitUntil,
   navTimeoutMs,
   readyTimeoutMs,
+  readyMinResults,
+  settleResults,
   postReadyDelayMs,
   pageParallel,
   skipSocksAlt,
@@ -608,6 +734,7 @@ module.exports = {
   jitterMs,
   probeMs,
   probeProxy,
+  probeLive,
   isSorryUrl,
   isSoftBlock,
   dismissConsent,

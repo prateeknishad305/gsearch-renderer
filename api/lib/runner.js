@@ -11,10 +11,19 @@ const g = require('./google');
 const session = require('./googleSession');
 const ip = require('./googleIp');
 const lock = require('./googleLock');
+const exitState = require('./exitState');
 
 function intEnv(name, dflt) {
   const v = parseInt(process.env[name], 10);
   return Number.isFinite(v) && v >= 0 ? v : dflt;
+}
+
+// A navigation timeout says the page did not load in time, not that the exit
+// is gone. Residential exits are routinely slower than the render budget.
+function isTimeoutError(err) {
+  if (!err) return false;
+  if (err.name === 'TimeoutError') return true;
+  return /timed? ?out|timeout/i.test(String(err.message || ''));
 }
 
 const NAV_TIMEOUT_MS = intEnv('NAVIGATION_TIMEOUT', intEnv('GOOGLE_NAV_MS', 25000));
@@ -129,8 +138,9 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
   }
 
   const waitUntil = google ? g.navWaitUntil() : 'domcontentloaded';
-  const navMs = google ? g.navTimeoutMs() : NAV_TIMEOUT_MS;
-  const readyMs = google ? g.readyTimeoutMs() : READY_TIMEOUT_MS;
+  const navMs = google ? g.navTimeoutMs(proxy) : NAV_TIMEOUT_MS;
+  const readyMs = google ? g.readyTimeoutMs(proxy) : READY_TIMEOUT_MS;
+  const readyMin = google ? g.readyMinResults() : 1;
 
   let navError = null;
   let navStatus = 0;
@@ -179,19 +189,25 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
     const readyStart = Date.now();
     await page
       .waitForFunction(
-        (readySel) => {
-          if (document.querySelector(readySel)) return true;
+        (args) => {
+          const readySel = args.sel;
+          const min = args.min;
+          if (min > 1) {
+            const nodes = document.querySelectorAll(readySel);
+            if (nodes.length >= min) return true;
+          } else if (document.querySelector(readySel)) return true;
           const t = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ');
           return /unusual traffic|automated queries|403\s*-\s*forbidden|access denied|prove you are human|verify you are human|went wrong during verification|enablejs|captcha|email us|drag the slider|not a bot|not yet available in your country|temporarily unavailable|service indisponible|verification required|protected by altcha|waiting for verification/i.test(
             t
           );
         },
-        cfg.ready,
+        { sel: cfg.ready, min: readyMin },
         { timeout: readyMs }
       )
       .catch(() => {});
     if (google) {
       await g.dismissConsent(page);
+      await g.settleResults(page);
       const hasH3 = await page.evaluate(() => !!document.querySelector('h3')).catch(() => false);
       const delay = g.postReadyDelayMs(hasH3);
       if (delay) await page.waitForTimeout(delay);
@@ -337,13 +353,14 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
         /* ignore */
       }
     }
+    const navTimedOut = !!navError && isTimeoutError(navError);
     const reason = navError
       ? `navigation failed: ${navError.message}`
       : block
         ? `blocked: ${block}`
         : `no result nodes found after render${excerpt ? ` (page text: ${excerpt})` : ''}`;
     const e = new Error(`Engine "${engine}" returned no results after browser render (${reason}).`);
-    e.code = block ? 'BLOCKED' : 'EMPTY_RESULTS';
+    e.code = navTimedOut ? 'TIMEOUT' : block ? 'BLOCKED' : 'EMPTY_RESULTS';
     throw e;
   }
 
@@ -351,6 +368,7 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
     const cookies = await context.cookies().catch(() => []);
     session.put(proxy, cookies, true);
     ip.record(proxy, 'OK');
+    if (proxy) exitState.note(proxy, 'tunnel', 'browser');
   }
 
   let debugHtml = '';
@@ -394,7 +412,7 @@ async function runQuery(opts) {
   }
   const google = engine === 'google' || engine === 'google_lite' || engine === 'chrome';
   const url = cfg.url({ q: query, num, start, hl, gl, proxy, tbs, before, after });
-  const navMs = google ? g.navTimeoutMs() : NAV_TIMEOUT_MS;
+  const navMs = google ? g.navTimeoutMs(proxy) : NAV_TIMEOUT_MS;
   const poolKey = google ? gotoPool.queryKey({ query, hl, gl }) : '';
 
   const exec = async () =>
@@ -465,6 +483,11 @@ async function runQuery(opts) {
   } catch (err) {
     if (!err || err.code !== 'SKIP') ip.record(proxy, err && err.code ? err.code : 'ERROR');
     if (err && (err.code === 'BLOCKED' || err.code === 'CIRCUIT_OPEN')) session.drop(proxy);
+    if (proxy && google) {
+      if (err && err.code === 'BLOCKED') exitState.note(proxy, 'gated', 'browser');
+      else if (err && err.code === 'TIMEOUT') exitState.note(proxy, 'slow', 'browser');
+      else if (err && (err.code === 'EMPTY_RESULTS' || err.code === 'ERROR')) exitState.note(proxy, 'dead', 'browser');
+    }
     throw err;
   } finally {
     held.release();

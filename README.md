@@ -56,6 +56,7 @@ is identical on every Google path.
 | `hl`      | `en`     | Interface language |
 | `gl`      | `us`     | Country |
 | `proxy`   | `""`     | Optional browser proxy (e.g. `http://user:pass@host:port`) |
+| `session` | *(none)* | Keeps one exit for every query that carries the same session id, the way a residential network keeps one address for one session. Google reads a walk through pages from one address as one user; a walk that changes its address every query reads as a crowd. |
 | `nocache` | `0`      | Set to `1` to bypass the results cache |
 | `debug`   | `0`      | Set to `1` to skip the lite path/cache and include `debug_html` |
 | `token`   | *(none)* | API token when `API_TOKEN` is set on the deployment |
@@ -66,6 +67,8 @@ Engines: `google`, `bing`, `brave`, `mojeek`, `startpage`, `yahoo`, `duckduckgo`
 Render flavors: `chromium`, `firefox`, `edge`, `safari`, `brave`, `tor`, `camoufox`. Each uses a native binary when installed; otherwise Chromium with that browser's UA. `camoufox` is the Camoufox Firefox fork with strongest fingerprint spoofing (canvas, WebGL, fonts, audio, CDP patches).
 
 `engines=google,bing` tries in order (fallback). `mode=merge` runs them in parallel and unions unique URLs. `engines=*` / `engines=all` tries every engine. Lite HTTP is used first for engines that serve static SERP HTML (Google `gbv=2`, DDG, Bing, Brave, Yahoo, Mojeek, Ecosia, Startpage); Chromium is the fallback. `browser=firefox|edge|safari|brave|tor` sets the render UA (and a native binary when installed). Proxies are auto-classified residential vs datacenter (host/user heuristics; bare IPs = DC). Google Chromium prefers residential and skips DC when any resi exit exists. Lite and other engines use DC first, then **direct IP** (`PROXY_FALLBACK_DIRECT`, default on).
+
+The exit that serves a Google search is chosen by three things: the state of the exit (did it work lately), the reputation of the address behind it (is that address known as a proxy or a hosting address), and the order of the pool. `GET /api/stats` shows the order the exits are tried in (`exit_order`) and the verdict of every address that was checked (`exit_reputation`). With `EXIT_REPUTATION_CLASS=clean,mobile` the pool holds only the exits whose address is a consumer or a mobile address that no database knows as a proxy — the shape of address a home line has — and the addresses that are known as proxies or hosting addresses are left out until nothing of that kind is left.
 
 ### `POST /search` (also `POST /api/serper`)
 
@@ -152,6 +155,14 @@ interstitial), retries with another member before falling back to a direct reque
 | `PROXY_WINDOW_MS`        | `28000` | Time budget per page (multiplied by `pages`) |
 | `PROXY_SHARD_TOTAL`      | `1`     | Split the pool across N instances (host 10 APIs -> `10`) |
 | `PROXY_SHARD_INDEX`      | `0`     | This instance's shard (`0..N-1`) — each gets a disjoint slice |
+| `PROXY_POOL_FILE`        | *(none)* | Path to a file with proxy URLs. The file wins over the live list and is read on every request, so a fresh list is picked up without a restart. |
+| `PROXY_POOL_KIND`        | *(none)* | Kind of the exits in `PROXY_POOL_FILE` (`residential`, `datacenter`). A bare address in a file is otherwise taken for a datacenter exit. |
+| `PROXY_POOL_VERIFIED`    | `0`     | `1` marks every exit of `PROXY_POOL_FILE` as checked, so the renderer does not spend a reachability probe on it. Use it for a list that was rendered against a real result page. |
+| `EXIT_REPUTATION`       | `1`     | Screen the exits by the reputation of the address they leave from. Every exit is asked for its address, the address is looked up in a reputation database, and the exits whose address is known as a proxy or a hosting address are tried last. |
+| `EXIT_REPUTATION_STRICT`| `0`     | `1` drops the exits whose address is a hosting address, as long as another exit is left. |
+| `EXIT_REPUTATION_LIMIT` | `24`    | How many exits are checked per screen. |
+| `EXIT_REPUTATION_WORKERS`| `4`    | How many exits are asked for their address at the same time. |
+| `EXIT_REPUTATION_CLASS` | *(none)* | Classes of address that are allowed in the pool (`clean`, `mobile`, `shared`, `hosting`). `clean,mobile` keeps only the exits whose address is a consumer or a mobile address that no database knows as a proxy, which is the address a home line has. The filter is dropped while no exit of the wanted classes is known. |
 
 | Env var             | Default | Description |
 |---------------------|---------|-------------|
@@ -770,7 +781,11 @@ layer (`GOOGLE_CH_UA=1`); both default to off. Leave these off for Google and en
 them only when spoofing for some other site.
 
 So `engine=google` / `chrome` normally return Google results via the browser render
-(`source: "render"`) using the free proxy pool. `google_lite` uses the plain-HTTP
+(`source: "render"`) using the consented pool. The page is read when the result
+list stops growing, not when the first heading appears: `GOOGLE_READY_MIN`
+(results to wait for, 3 by default) has to be reached before the list is read,
+and the list is then given a moment to settle (`GOOGLE_SETTLE_QUIET_MS`,
+800 ms). `google_lite` uses the plain-HTTP
 `gbv=2` path first, then Chrome fallback — **unless no residential exits are
 available**. Datacenter exits now get Google's JS shell (`enablejs`) or `/sorry` over
 plain HTTP, so without residential proxies `google_lite` skips the wasted HTTP round
@@ -779,10 +794,18 @@ fetch also commits the navigation and waits for the result selector instead of b
 on `domcontentloaded`, which Google often never fires through slow exits. Set
 `LITE_GOOGLE_HTTP=1` to force the old HTTP-first behaviour, `0` to always skip it.
 
-**The free pool is datacenter-only.** Every exit in it is a hosting address, and
-a hosting address is exactly what Google refuses — the browser render gets through
-by executing the page, but it is a fight the pool cannot win on volume. A
-*residential* exit changes the game, and the only free source of one is a device
+**The pool holds consented devices, not free lists.** Every exit in it is the
+device of an operator who agreed to it, and the address the world sees is the
+address of that subscriber. The pool is rebuilt from the collector's line
+report (`/lines`), one line for every device that is online.
+
+**The renderer never leaves the machine on its own address when a pool is
+configured.** If the reputation filter or the cooldown leaves the pool
+empty, the pool is used anyway: a request that goes out on the host's own
+address is exactly what Google refuses. `PROXY_FALLBACK_DIRECT=0` is the
+same rule for the other engines.
+
+A *residential* exit changes the game, and the only source of one is a device
 you own: run the renderer on an Android phone (Termux) or a home connection and
 the address Google sees is a subscriber address. See
 [Android phone (Termux)](#7-android-phone-termux--the-free-residential-exit).

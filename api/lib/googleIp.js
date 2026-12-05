@@ -12,6 +12,17 @@ function openMs() {
   return Math.max(1000, intEnv('GOOGLE_IP_COOLDOWN_MS', 180000));
 }
 
+// An exit that keeps failing is left alone for longer and longer: the first
+// failure waits out one cooldown, the next one waits out twice as long, and
+// the cap keeps the list from forgetting an exit forever. An exit that
+// answers again starts at the first cooldown again.
+function cooldownMs(slot) {
+  const base = openMs();
+  const cap = Math.max(base, intEnv('GOOGLE_IP_COOLDOWN_MAX_MS', 1800000));
+  const extra = Math.max(0, (slot.consecutive_fail || 0) - openAfter());
+  return Math.min(cap, base * Math.pow(2, extra));
+}
+
 function slot(proxy) {
   const k = proxyKey(proxy);
     if (!slots[k]) {
@@ -60,7 +71,7 @@ function record(proxy, code) {
   else if (code === 'EMPTY_RESULTS' || code === 'SOFT_BLOCK') s.empty += 1;
   else s.error += 1;
   s.consecutive_fail += 1;
-  if (s.consecutive_fail >= openAfter()) s.skip_until = Date.now() + openMs();
+  if (s.consecutive_fail >= openAfter()) s.skip_until = Date.now() + cooldownMs(s);
 }
 
 // An exit that answered Google recently does not need the extra probe
