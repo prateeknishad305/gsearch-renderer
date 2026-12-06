@@ -805,6 +805,12 @@ empty, the pool is used anyway: a request that goes out on the host's own
 address is exactly what Google refuses. `PROXY_FALLBACK_DIRECT=0` is the
 same rule for the other engines.
 
+**A cooldown is an order, not a veto.** The exits that are ready to answer are
+asked first and an exit that is cooling down after a failure is asked when no
+other exit is left, so one bad minute never turns every later request into a
+refusal that never rendered a page. A skipped exit also keeps its record: it
+did not fail again, it was not asked.
+
 A *residential* exit changes the game, and the only source of one is a device
 you own: run the renderer on an Android phone (Termux) or a home connection and
 the address Google sees is a subscriber address. See

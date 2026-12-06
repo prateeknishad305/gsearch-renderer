@@ -403,7 +403,7 @@ async function renderOnPage({ engine, cfg, page, context, num, hl, gl, debug, pr
 }
 
 async function runQuery(opts) {
-  const { engine, query, num = 10, start = 0, hl = 'en', gl = 'us', proxy, debug, browser, tbs, before, after, deadlineAt, signal } = opts;
+  const { engine, query, num = 10, start = 0, hl = 'en', gl = 'us', proxy, debug, browser, tbs, before, after, deadlineAt, signal, allowCooling } = opts;
   const cfg = ENGINES[engine];
   if (!cfg) {
     const e = new Error(`Unknown engine "${engine}". Available: ${Object.keys(ENGINES).join(', ')}`);
@@ -451,7 +451,10 @@ async function runQuery(opts) {
 
   if (!google) return exec();
 
-  if (ip.shouldSkip(proxy)) {
+  // An exit that is cooling down is skipped while another exit can answer.
+  // The request says so with allowCooling when the cooling exit is the last
+  // one it has: a cooldown is a preference, not a veto.
+  if (ip.shouldSkip(proxy) && !allowCooling) {
     const e = new Error(`Engine "google" skipped this exit for ${ip.remainingMs(proxy)}ms after repeated blocks`);
     e.code = 'CIRCUIT_OPEN';
     throw e;
@@ -481,7 +484,9 @@ async function runQuery(opts) {
   try {
     out = await exec();
   } catch (err) {
-    if (!err || err.code !== 'SKIP') ip.record(proxy, err && err.code ? err.code : 'ERROR');
+    // An exit that was skipped was never asked, so its record keeps the
+    // failure it had instead of counting one more failure that never happened.
+    if (!err || (err.code !== 'SKIP' && err.code !== 'CIRCUIT_OPEN')) ip.record(proxy, err && err.code ? err.code : 'ERROR');
     if (err && (err.code === 'BLOCKED' || err.code === 'CIRCUIT_OPEN')) session.drop(proxy);
     if (proxy && google) {
       if (err && err.code === 'BLOCKED') exitState.note(proxy, 'gated', 'browser');

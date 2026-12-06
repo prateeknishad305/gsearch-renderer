@@ -153,7 +153,8 @@ function workerKey({ proxy, hl, gl, google, disableHttp2, browser: browserName, 
   if (proxy) {
     try {
       const u = new URL(proxy);
-      host = `${u.protocol}//${u.hostname}:${u.port || ''}`;
+      const user = u.username ? `${decodeURIComponent(u.username)}@` : '';
+      host = `${user}${u.protocol}//${u.hostname}:${u.port || ''}`;
     } catch {
       host = 'proxy';
     }

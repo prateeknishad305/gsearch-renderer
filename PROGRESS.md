@@ -1,5 +1,31 @@
 # Progress
 
+## 2026-12-06 - A cooling exit is a last resort, not a veto
+
+- The cooldown had become a veto. One navigation that ran out of time opened the
+  circuit of an exit, the exit was then put aside by the pool, and every later
+  request died instantly with `exit cooling down` without rendering a page at
+  all: the request never asked Google again. The cooldown is now an order. The
+  exits that are ready to answer are asked first, an exit that is cooling down
+  is asked when no other exit is left, and the exit that answers again clears
+  its cooldown as it always did. An exit that was skipped keeps the record it
+  had: it was not asked, so it did not fail again.
+
+- Two lines of one bridge were one exit in two places. The browser context and
+  the rotation set knew a line only by its address, so ten consented devices
+  behind one bridge shared one context and one cooldown slot. The name of the
+  line (the operator of the device) is part of both keys now.
+
+- Live: eight searches in a row through the consented bridge, six of them with
+  two to ten results in 13.7 s to 37.7 s, one navigation that ran out of time
+  and one page without result nodes, both on the single datacenter exit that is
+  online. No request was refused by the cooldown.
+
+Touched modules: `api/search.js` (`buildGoogleTries`, `splitCooling`,
+`keptPoolProxies`, `attempt`), `api/lib/runner.js` (`allowCooling`),
+`api/lib/browserPool.js` (`workerKey`), `api/lib/proxyPool.js`
+(`proxyIdentity`).
+
 ## 2026-12-05 - Ten lines on one bridge stay ten exits
 
 - The pool was cut down to one exit per host. Ten consented devices all reach

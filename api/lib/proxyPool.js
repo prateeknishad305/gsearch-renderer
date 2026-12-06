@@ -198,7 +198,9 @@ function proxyIdentity(p) {
   if (!p) return 'direct';
   try {
     const u = new URL(p);
-    return `${u.hostname}:${u.port || (u.protocol === 'https:' ? '443' : '80')}`;
+    const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+    const user = u.username ? `${decodeURIComponent(u.username)}@` : '';
+    return `${user}${u.hostname}:${port}`;
   } catch {
     return String(p);
   }

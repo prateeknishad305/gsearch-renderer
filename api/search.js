@@ -258,11 +258,25 @@ function stickyKeyFor(engine, query, hl, gl, session) {
 // instead of leaving the machine on its own address.
 function keptPoolProxies() {
   try {
-    const raw = getShardPool().map(toChromiumProxy).filter((p) => p && chromiumProxyOk(p));
+    const raw = uniqueHosts(getShardPool().map(toChromiumProxy).filter((p) => p && chromiumProxyOk(p)));
     return raw.slice(0, 2);
   } catch {
     return [];
   }
+}
+
+// The exits of a request come in two kinds: the ones that are ready to answer
+// and the ones that are cooling down after a failure. The ready ones are
+// asked first and a cooling one is asked only when no other exit is left, so
+// a cooldown never turns a request into a failure with no answer at all.
+function splitCooling(candidates) {
+  const ready = [];
+  const cooling = [];
+  for (const c of candidates || []) {
+    if (c && googleIp.shouldSkip(c)) cooling.push(c);
+    else ready.push(c);
+  }
+  return { ready, cooling };
 }
 
 function buildGoogleTries(explicitProxy, stickyKey, scoped) {
@@ -275,8 +289,12 @@ function buildGoogleTries(explicitProxy, stickyKey, scoped) {
       /* ignore */
     }
   }
-  let pool = uniqueHosts(googleProxyPool(getShardPool()).map((p) => g.preferHttp(p)));
-  pool = googleIp.pickOpen(pool);
+  const lines = uniqueHosts(googleProxyPool(getShardPool()).map((p) => g.preferHttp(p)));
+  // An exit that is cooling down is not asked first, but it is not thrown
+  // away either: when every exit of the pool is cooling, one of them is
+  // still the answer the caller asked for.
+  const coolingLines = lines.filter((p) => googleIp.shouldSkip(p));
+  let pool = googleIp.pickOpen(lines);
   pool = exitState.sortByReliability(pool.filter((p) => exitState.canUse(p, 'browser')), 'browser');
   // The reputation of the address behind an exit decides which of two equally
   // reliable exits is asked first: an address that no database knows as a
@@ -299,6 +317,7 @@ function buildGoogleTries(explicitProxy, stickyKey, scoped) {
     else restPool.push(p);
   }
   const ordered = scopedPool.concat(goodPool, restPool);
+  const cooling = coolingLines.filter((p) => exitState.canUse(p, 'browser'));
   const tries = [];
   const seen = new Set();
   const sticky = peekStickyGoogleProxy(stickyKey);
@@ -311,12 +330,15 @@ function buildGoogleTries(explicitProxy, stickyKey, scoped) {
       seen.add(proxyIdentity(one));
     }
   }
-  const max = Math.min(pool.length, retryAttempts(intEnv('GOOGLE_PROXY_ATTEMPTS', intEnv('PROXY_ATTEMPTS', 8))));
+  const max = Math.min(ordered.length + cooling.length, retryAttempts(intEnv('GOOGLE_PROXY_ATTEMPTS', intEnv('PROXY_ATTEMPTS', 8))));
   while (tries.length < max) {
-    const next = takeGoogleProxy(ordered, seen, goodPool);
-    if (!next) break;
+    let next = takeGoogleProxy(ordered, seen, goodPool);
+    if (!next || seen.has(proxyIdentity(next))) {
+      const cool = takeGoogleProxy(cooling, seen, []);
+      if (!cool || seen.has(proxyIdentity(cool))) break;
+      next = cool;
+    }
     const id = proxyIdentity(next);
-    if (seen.has(id)) break;
     seen.add(id);
     tries.push(next);
   }
@@ -524,8 +546,12 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
     // of its own: the width of the race and the number of pages share the
     // browser slots.
     const width = Math.max(1, proxyRace.raceWidth() - (parallel ? pageCount - 1 : 0));
+    // The exits that are ready to answer are asked first. The exits that are
+    // cooling down are asked after them, and only when the ready ones did not
+    // answer: a cooldown is a preference, not a veto.
+    const { ready, cooling } = splitCooling(candidates);
 
-    async function attempt(candidate, signal) {
+    async function attempt(candidate, signal, allowCooling) {
       if (signal && signal.aborted) {
         const e = new Error('race lost');
         e.code = 'SKIP';
@@ -541,7 +567,7 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
         e.code = 'SKIP';
         throw e;
       }
-      if (candidate && googleIp.shouldSkip(candidate)) {
+      if (candidate && googleIp.shouldSkip(candidate) && !allowCooling) {
         const e = new Error('exit cooling down');
         e.code = 'CIRCUIT_OPEN';
         throw e;
@@ -569,7 +595,7 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
       localAttempts += 1;
       const attemptStart = Date.now();
       try {
-        const r = await runQuery({ engine, query, num: perPage, start: offset, hl, gl, proxy: candidate, debug, browser: renderBrowser, tbs, before, after, deadlineAt: deadline, signal });
+        const r = await runQuery({ engine, query, num: perPage, start: offset, hl, gl, proxy: candidate, debug, browser: renderBrowser, tbs, before, after, deadlineAt: deadline, signal, allowCooling });
         if (String(process.env.GOOGLE_TIMING || '0') === '1' && Date.now() - attemptStart >= 1000) {
           console.error(`[attempt] engine=${engine} took ${Date.now() - attemptStart}ms (render ${r.duration_ms}ms)`);
         }
@@ -593,12 +619,16 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
       }
     }
 
-    for (const group of proxyRace.batches(candidates, width)) {
+    const rounds = [];
+    for (const group of proxyRace.batches(ready, width)) rounds.push({ batch: group, allowCooling: false });
+    for (const group of proxyRace.batches(cooling, width)) rounds.push({ batch: group, allowCooling: true });
+
+    for (const round of rounds) {
       if (Date.now() > deadline) break;
-      const batch = skipProxies ? group.filter((c) => !c) : group;
+      const batch = skipProxies ? round.batch.filter((c) => !c) : round.batch;
       if (!batch.length) continue;
       try {
-        const win = await proxyRace.firstOk(batch.map((c) => (signal) => attempt(c, signal)));
+        const win = await proxyRace.firstOk(batch.map((c) => (signal) => attempt(c, signal, round.allowCooling)));
         pageResults = win.pageResults;
         used = win.used;
         dur = win.dur;
@@ -646,7 +676,7 @@ async function searchEngine({ engine, query, num, pages = 1, start = 0, hl = 'en
         if (candidate == null) continue;
         localAttempts += 1;
         try {
-        const r = await runQuery({ engine, query, num: perPage, start: offset, hl, gl, proxy: candidate, debug, browser: renderBrowser, tbs, before, after, deadlineAt: deadline });
+        const r = await runQuery({ engine, query, num: perPage, start: offset, hl, gl, proxy: candidate, debug, browser: renderBrowser, tbs, before, after, deadlineAt: deadline, allowCooling: true });
           pageResults = r.results;
           dur = r.duration_ms;
           used = candidate;
@@ -1288,3 +1318,4 @@ module.exports.fallbackDelayMs = fallbackDelayMs;
 module.exports.stickyKeyFor = stickyKeyFor;
 module.exports.buildGoogleTries = buildGoogleTries;
 module.exports.keptPoolProxies = keptPoolProxies;
+module.exports.splitCooling = splitCooling;
