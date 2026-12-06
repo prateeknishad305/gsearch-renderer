@@ -213,11 +213,22 @@ function proxyHost(p) {
   }
 }
 
+function proxyLineKey(p) {
+  if (!p) return 'direct';
+  try {
+    const u = new URL(p);
+    const user = decodeURIComponent(u.username || '');
+    return `${u.hostname.toLowerCase()}|${user}`;
+  } catch {
+    return String(p);
+  }
+}
+
 function uniqueHosts(list) {
   const out = [];
   const seen = new Set();
   for (const p of Array.isArray(list) ? list : []) {
-    const h = proxyHost(p);
+    const h = proxyLineKey(p);
     if (seen.has(h)) continue;
     seen.add(h);
     out.push(p);
@@ -507,6 +518,7 @@ module.exports = {
   SOCKS_PORTS,
   proxyIdentity,
   proxyHost,
+  proxyLineKey,
   uniqueHosts,
   takeGoogleProxy,
   takeStickyGoogleProxy,

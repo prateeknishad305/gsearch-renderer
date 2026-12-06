@@ -1,5 +1,20 @@
 # Progress
 
+## 2026-12-05 - Ten lines on one bridge stay ten exits
+
+- The pool was cut down to one exit per host. Ten consented devices all reach
+  the renderer through one bridge on `127.0.0.1:8897`, so the pool held one
+  line and the other nine devices were idle. The name in front of the proxy
+  (the operator of the device) is what tells the lines apart now, so the key
+  of an exit is the host and the name together. Two entries without a name of
+  their own are still one exit, as before.
+
+- Live: eight searches in a row answered with three to nine results each in
+  6.8 s to 28.2 s, every checkout went through the consented bridge and
+  none of them went out directly.
+
+Touched modules: `api/lib/proxyPool.js` (`proxyLineKey`, `uniqueHosts`).
+
 ## 2026-12-05 - The renderer stays on the consented line, and reads the page when it is done
 
 - The free lists are gone. The pool is built from the collector's line
